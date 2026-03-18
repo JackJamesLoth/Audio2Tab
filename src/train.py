@@ -34,6 +34,7 @@ MIN_VALID_FRET = -2
 MAX_VALID_FRET = 24
 MAX_AUDIO_LOAD_ATTEMPTS = 8
 DEFAULT_AUGMENTATION_PROBABILITY = 0.5
+PITCH_SHIFT_CANDIDATES = (-3, -2, -1, 1, 2, 3)
 
 
 def parse_args() -> argparse.Namespace:
@@ -86,7 +87,10 @@ def parse_args() -> argparse.Namespace:
         "--audio_augmentations",
         nargs="*",
         default=None,
-        help="Optional train-time audio augmentation names to apply after chunk loading, e.g. --audio_augmentations noop.",
+        help=(
+            "Optional train-time audio augmentation names to apply after chunk loading, "
+            "e.g. --audio_augmentations pitch_shift or --audio_augmentations noop."
+        ),
     )
     parser.add_argument(
         "--augmentation_probability",
@@ -250,6 +254,14 @@ class AudioAugmentationContext:
     audio_path: str
     start_time: float
     end_time: float
+    valid_token_set: Optional[Sequence[str]] = None
+
+
+@dataclass
+class AudioAugmentationPayload:
+    audio_array: List[float]
+    tokens: List[str]
+    text: str
 
 
 class AudioAugmentationPipeline:
@@ -257,7 +269,7 @@ class AudioAugmentationPipeline:
         self,
         augmentation_names: Sequence[str],
         transforms: Sequence[
-            Callable[[List[float], int, random.Random, AudioAugmentationContext], List[float]]
+            Callable[[AudioAugmentationPayload, int, random.Random, AudioAugmentationContext], AudioAugmentationPayload]
         ],
     ) -> None:
         self.augmentation_names = list(augmentation_names)
@@ -268,32 +280,42 @@ class AudioAugmentationPipeline:
 
     def __call__(
         self,
-        audio_array: Sequence[float],
+        payload: AudioAugmentationPayload,
         sample_rate: int,
         rng: random.Random,
         context: AudioAugmentationContext,
-    ) -> List[float]:
-        augmented = list(audio_array)
+    ) -> AudioAugmentationPayload:
+        augmented = AudioAugmentationPayload(
+            audio_array=list(payload.audio_array),
+            tokens=list(payload.tokens),
+            text=payload.text,
+        )
         for transform in self.transforms:
             augmented = transform(augmented, sample_rate, rng, context)
         return augmented
 
 
 def apply_noop_audio_augmentation(
-    audio_array: List[float],
+    payload: AudioAugmentationPayload,
     sample_rate: int,
     rng: random.Random,
     context: AudioAugmentationContext,
-) -> List[float]:
+) -> AudioAugmentationPayload:
     del sample_rate, rng, context
-    return list(audio_array)
+    return AudioAugmentationPayload(
+        audio_array=list(payload.audio_array),
+        tokens=list(payload.tokens),
+        text=payload.text,
+    )
 
 
 def build_audio_augmentation_pipeline(augmentation_names: Optional[Sequence[str]]) -> AudioAugmentationPipeline:
     registry: Dict[
-        str, Callable[[List[float], int, random.Random, AudioAugmentationContext], List[float]]
+        str,
+        Callable[[AudioAugmentationPayload, int, random.Random, AudioAugmentationContext], AudioAugmentationPayload],
     ] = {
         "noop": apply_noop_audio_augmentation,
+        "pitch_shift": apply_pitch_shift_augmentation,
     }
     resolved_names = list(augmentation_names or [])
     unknown_names = sorted(name for name in resolved_names if name not in registry)
@@ -604,6 +626,143 @@ def parse_note_token(token: str) -> Tuple[int, int]:
         raise ValueError(f"Malformed normalized note token: '{token}'") from exc
 
 
+def shifted_note_token_is_valid(string_value: int, shifted_fret: int) -> bool:
+    if string_value == 6:
+        return MIN_VALID_FRET <= shifted_fret <= MAX_VALID_FRET
+    return 0 <= shifted_fret <= MAX_VALID_FRET
+
+
+def transpose_pitch_bearing_token(token: str, semitone_shift: int) -> Optional[str]:
+    if token.startswith("note:"):
+        string_value, fret_value = parse_note_token(token)
+        shifted_fret = fret_value + semitone_shift
+        if not shifted_note_token_is_valid(string_value, shifted_fret):
+            return None
+        return f"note:s{string_value}:f{shifted_fret}"
+
+    if token.startswith("nfx:grace:fret"):
+        fret_value = int(token.rsplit("fret", 1)[1])
+        shifted_fret = fret_value + semitone_shift
+        if not (0 <= shifted_fret <= 24):
+            return None
+        return f"nfx:grace:fret{shifted_fret}"
+
+    if token.startswith("nfx:trill:fret"):
+        fret_value = int(token.rsplit("fret", 1)[1])
+        shifted_fret = fret_value + semitone_shift
+        if not (0 <= shifted_fret <= 24):
+            return None
+        return f"nfx:trill:fret{shifted_fret}"
+
+    if token.startswith("nfx:harmonic:3:fret"):
+        fret_value = int(token.rsplit("fret", 1)[1])
+        shifted_fret = fret_value + semitone_shift
+        if not (12 <= shifted_fret <= 35):
+            return None
+        return f"nfx:harmonic:3:fret{shifted_fret}"
+
+    if token.startswith("nfx:harmonic:2:pitch"):
+        match = re.fullmatch(r"nfx:harmonic:2:pitch(-?\d+):octave(-?\d+)", token)
+        if match is None:
+            raise ValueError(f"Malformed harmonic pitch token: '{token}'")
+        pitch_value = int(match.group(1))
+        octave_value = int(match.group(2))
+        shifted_pitch = pitch_value + semitone_shift
+        if not (0 <= shifted_pitch <= 11):
+            return None
+        return f"nfx:harmonic:2:pitch{shifted_pitch}:octave{octave_value}"
+
+    return token
+
+
+def compute_valid_pitch_shift_values(tokens: Sequence[str]) -> List[int]:
+    valid_shifts: List[int] = []
+    for semitone_shift in PITCH_SHIFT_CANDIDATES:
+        shift_is_valid = True
+        for token in tokens:
+            shifted_token = transpose_pitch_bearing_token(token, semitone_shift)
+            if shifted_token is None:
+                shift_is_valid = False
+                break
+        if shift_is_valid:
+            valid_shifts.append(semitone_shift)
+    return valid_shifts
+
+
+def transpose_chunk_tokens(tokens: Sequence[str], semitone_shift: int) -> List[str]:
+    shifted_tokens: List[str] = []
+    for token in tokens:
+        shifted_token = transpose_pitch_bearing_token(token, semitone_shift)
+        if shifted_token is None:
+            raise ValueError(f"Invalid pitch shift {semitone_shift} for token '{token}'")
+        shifted_tokens.append(shifted_token)
+    return shifted_tokens
+
+
+def apply_audio_pitch_shift(audio_array: Sequence[float], sample_rate: int, semitone_shift: int) -> List[float]:
+    torchaudio_error: Optional[Exception] = None
+    try:
+        import torch
+        import torchaudio
+
+        waveform = torch.tensor(list(audio_array), dtype=torch.float32).unsqueeze(0)
+        shifted_waveform = torchaudio.functional.pitch_shift(
+            waveform,
+            sample_rate=sample_rate,
+            n_steps=semitone_shift,
+            bins_per_octave=12,
+        )
+        return shifted_waveform.squeeze(0).tolist()
+    except Exception as exc:
+        torchaudio_error = exc
+
+    try:
+        import numpy as np
+        import librosa
+
+        waveform_np = np.asarray(list(audio_array), dtype=np.float32)
+        shifted_waveform = librosa.effects.pitch_shift(
+            waveform_np,
+            sr=sample_rate,
+            n_steps=semitone_shift,
+            bins_per_octave=12,
+        )
+        return shifted_waveform.astype(np.float32).tolist()
+    except Exception as exc:
+        raise RuntimeError(
+            "Pitch shift augmentation requires torchaudio or librosa support in the runtime environment. "
+            f"torchaudio error: {torchaudio_error}; librosa error: {exc}"
+        ) from exc
+
+
+def apply_pitch_shift_augmentation(
+    payload: AudioAugmentationPayload,
+    sample_rate: int,
+    rng: random.Random,
+    context: AudioAugmentationContext,
+) -> AudioAugmentationPayload:
+    del context
+    valid_shifts = compute_valid_pitch_shift_values(payload.tokens)
+    if not valid_shifts:
+        return AudioAugmentationPayload(
+            audio_array=list(payload.audio_array),
+            tokens=list(payload.tokens),
+            text=payload.text,
+        )
+
+    semitone_shift = rng.choice(valid_shifts)
+    shifted_tokens = transpose_chunk_tokens(payload.tokens, semitone_shift)
+    shifted_audio_array = apply_audio_pitch_shift(payload.audio_array, sample_rate, semitone_shift)
+    if not shifted_audio_array:
+        raise RuntimeError(f"Pitch shift augmentation produced an empty waveform for semitone shift {semitone_shift}.")
+
+    return AudioAugmentationPayload(
+        audio_array=shifted_audio_array,
+        tokens=shifted_tokens,
+        text=" ".join(shifted_tokens),
+    )
+
+
 def expand_repeat_tokens(tokens: Sequence[str]) -> List[str]:
     expanded_tokens: List[str] = []
     notes_so_far: List[str] = []
@@ -746,14 +905,10 @@ class DadaGPChunkDataset:
         rows: Sequence[Dict[str, str]],
         min_duration_seconds: float,
         target_sample_rate: int,
-        feature_extractor: Any,
-        tokenizer: Any,
         max_label_length: int,
         seed: int,
         split_name: str,
         is_train: bool,
-        augmentation_pipeline: Optional[AudioAugmentationPipeline] = None,
-        augmentation_probability: float = 0.0,
         shift_audio: bool = False,
         verbose: bool = False,
         valid_token_set: Optional[Sequence[str]] = None,
@@ -761,13 +916,9 @@ class DadaGPChunkDataset:
         self.rows = list(rows)
         self.min_duration_seconds = min_duration_seconds
         self.target_sample_rate = target_sample_rate
-        self.feature_extractor = feature_extractor
-        self.tokenizer = tokenizer
         self.max_label_length = max_label_length
         self.split_name = split_name
         self.is_train = is_train
-        self.augmentation_pipeline = augmentation_pipeline or AudioAugmentationPipeline([], [])
-        self.augmentation_probability = validate_augmentation_probability(augmentation_probability)
         self.shift_audio = shift_audio
         self.verbose = verbose
         self.valid_token_set = set(valid_token_set) if valid_token_set is not None else None
@@ -829,45 +980,7 @@ class DadaGPChunkDataset:
                 f"start_time={audio_start_time:.4f} end_time={audio_end_time:.4f}"
             )
 
-        if self.is_train and self.augmentation_pipeline.is_enabled():
-            if self.rng.random() < self.augmentation_probability:
-                augmentation_context = AudioAugmentationContext(
-                    sample_id=chunk["sample_id"],
-                    dataset_name=chunk["dataset_name"],
-                    split_name=self.split_name,
-                    audio_path=chunk["audio_path"],
-                    start_time=audio_start_time,
-                    end_time=audio_end_time,
-                )
-                audio_array = self.augmentation_pipeline(
-                    audio_array=audio_array,
-                    sample_rate=self.target_sample_rate,
-                    rng=self.rng,
-                    context=augmentation_context,
-                )
-                if not audio_array:
-                    raise RuntimeError(
-                        f"Audio augmentation returned an empty chunk for sample_id={chunk['sample_id']} "
-                        f"audio_path={chunk['audio_path']} start_time={audio_start_time:.4f} "
-                        f"end_time={audio_end_time:.4f}"
-                    )
-
-        features = self.feature_extractor(
-            audio_array,
-            sampling_rate=self.target_sample_rate,
-            return_attention_mask=False,
-        )
-        label_ids = self.tokenizer(
-            chunk["text"],
-            truncation=True,
-            max_length=self.max_label_length - 1,
-            add_special_tokens=True,
-        )["input_ids"]
-        label_ids = self._finalize_label_ids(label_ids, chunk["sample_id"])
-
         return {
-            "input_features": features["input_features"][0],
-            "labels": label_ids,
             "text": chunk["text"],
             "tokens": list(chunk["tokens"]),
             "audio_array": audio_array,
@@ -879,22 +992,8 @@ class DadaGPChunkDataset:
             "end_time": chunk["end_time"],
             "audio_start_time": audio_start_time,
             "audio_end_time": audio_end_time,
+            "is_train": self.is_train,
         }
-
-    def _finalize_label_ids(self, label_ids: Sequence[int], sample_id: str) -> List[int]:
-        finalized = list(label_ids)
-        eos_token_id = self.tokenizer.eos_token_id
-
-        if eos_token_id is not None and (not finalized or finalized[-1] != eos_token_id):
-            finalized.append(eos_token_id)
-
-        if len(finalized) > self.max_label_length:
-            raise ValueError(
-                f"Prepared label sequence exceeds --max_label_length for sample_id={sample_id}: "
-                f"{len(finalized)} > {self.max_label_length}"
-            )
-
-        return finalized
 
     def _load_valid_songs(
         self, rows: Sequence[Dict[str, str]]
@@ -1597,15 +1696,95 @@ class WhisperDataCollator:
     processor_feature_extractor: Any
     tokenizer: Any
     torch_module: Any
+    target_sample_rate: int
+    max_label_length: int
+    augmentation_names: Sequence[str]
+    augmentation_probability: float
+    seed: int
+
+    def __post_init__(self) -> None:
+        self.rng = random.Random(self.seed)
+
+    def _finalize_label_ids(self, label_ids: Sequence[int], sample_id: str) -> List[int]:
+        finalized = list(label_ids)
+        eos_token_id = self.tokenizer.eos_token_id
+
+        if eos_token_id is not None and (not finalized or finalized[-1] != eos_token_id):
+            finalized.append(eos_token_id)
+
+        if len(finalized) > self.max_label_length:
+            raise ValueError(
+                f"Prepared label sequence exceeds --max_label_length for sample_id={sample_id}: "
+                f"{len(finalized)} > {self.max_label_length}"
+            )
+
+        return finalized
+
+    def _tokenize_labels(self, features: Sequence[Dict[str, Any]]) -> Any:
+        label_sequences = []
+        for feature in features:
+            label_ids = self.tokenizer(
+                feature["text"],
+                truncation=True,
+                max_length=self.max_label_length - 1,
+                add_special_tokens=True,
+            )["input_ids"]
+            label_sequences.append(
+                {"input_ids": self._finalize_label_ids(label_ids, feature["sample_id"])}
+            )
+        labels_batch = self.tokenizer.pad(label_sequences, return_tensors="pt")
+        return labels_batch["input_ids"].masked_fill(labels_batch["attention_mask"].ne(1), -100)
+
+    def _choose_uniform_pitch_shift(self, features: Sequence[Dict[str, Any]]) -> Tuple[Optional[int], set[int]]:
+        coverage_by_shift: Dict[int, List[int]] = {shift: [] for shift in PITCH_SHIFT_CANDIDATES}
+        for index, feature in enumerate(features):
+            for shift in compute_valid_pitch_shift_values(feature["tokens"]):
+                coverage_by_shift[shift].append(index)
+
+        available_shifts = [shift for shift, indices in coverage_by_shift.items() if indices]
+        if not available_shifts:
+            return None, set()
+
+        chosen_shift = self.rng.choice(available_shifts)
+        return chosen_shift, set(coverage_by_shift[chosen_shift])
+
+    def _maybe_apply_batch_pitch_shift(self, features: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        is_train_batch = bool(features) and bool(features[0].get("is_train"))
+        if not is_train_batch:
+            return [dict(feature) for feature in features]
+        if "pitch_shift" not in set(self.augmentation_names):
+            return [dict(feature) for feature in features]
+        if self.rng.random() >= self.augmentation_probability:
+            return [dict(feature) for feature in features]
+
+        chosen_shift, eligible_indices = self._choose_uniform_pitch_shift(features)
+        if chosen_shift is None:
+            return [dict(feature) for feature in features]
+
+        augmented_features: List[Dict[str, Any]] = []
+        for index, feature in enumerate(features):
+            updated_feature = dict(feature)
+            updated_feature["tokens"] = list(feature["tokens"])
+            updated_feature["audio_array"] = list(feature["audio_array"])
+            if index in eligible_indices:
+                updated_feature["tokens"] = transpose_chunk_tokens(feature["tokens"], chosen_shift)
+                updated_feature["text"] = " ".join(updated_feature["tokens"])
+                updated_feature["audio_array"] = apply_audio_pitch_shift(
+                    feature["audio_array"], self.target_sample_rate, chosen_shift
+                )
+            augmented_features.append(updated_feature)
+        return augmented_features
 
     def __call__(self, features: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-        input_features = [{"input_features": feature["input_features"]} for feature in features]
-        batch = self.processor_feature_extractor.pad(input_features, return_tensors="pt")
-
-        label_features = [{"input_ids": feature["labels"]} for feature in features]
-        labels_batch = self.tokenizer.pad(label_features, return_tensors="pt")
-        labels = labels_batch["input_ids"].masked_fill(labels_batch["attention_mask"].ne(1), -100)
-        batch["labels"] = labels
+        processed_features = self._maybe_apply_batch_pitch_shift(features)
+        audio_arrays = [feature["audio_array"] for feature in processed_features]
+        batch = self.processor_feature_extractor(
+            audio_arrays,
+            sampling_rate=self.target_sample_rate,
+            return_attention_mask=False,
+            return_tensors="pt",
+        )
+        batch["labels"] = self._tokenize_labels(processed_features)
         return batch
 
 
@@ -1741,7 +1920,7 @@ def main() -> None:
         imports=imports,
     )
     valid_token_set = extract_valid_token_set(tokenizer)
-    augmentation_pipeline = build_audio_augmentation_pipeline(args.audio_augmentations)
+    build_audio_augmentation_pipeline(args.audio_augmentations)
 
     print('Getting feature extractor...')
     feature_extractor = imports["WhisperFeatureExtractor"](
@@ -1760,14 +1939,10 @@ def main() -> None:
         rows=train_rows,
         min_duration_seconds=args.max_audio_seconds,
         target_sample_rate=args.target_sample_rate,
-        feature_extractor=feature_extractor,
-        tokenizer=tokenizer,
         max_label_length=args.max_label_length,
         seed=args.seed,
         split_name=args.train_split,
         is_train=True,
-        augmentation_pipeline=augmentation_pipeline,
-        augmentation_probability=args.augmentation_probability,
         shift_audio=args.shift_audio,
         verbose=args.verbose,
         valid_token_set=valid_token_set,
@@ -1776,14 +1951,10 @@ def main() -> None:
         rows=test_rows,
         min_duration_seconds=args.max_audio_seconds,
         target_sample_rate=args.target_sample_rate,
-        feature_extractor=feature_extractor,
-        tokenizer=tokenizer,
         max_label_length=args.max_label_length,
         seed=args.seed,
         split_name=args.test_split,
         is_train=False,
-        augmentation_pipeline=augmentation_pipeline,
-        augmentation_probability=args.augmentation_probability,
         shift_audio=args.shift_audio,
         verbose=args.verbose,
         valid_token_set=valid_token_set,
@@ -1822,6 +1993,11 @@ def main() -> None:
         processor_feature_extractor=feature_extractor,
         tokenizer=tokenizer,
         torch_module=imports["torch"],
+        target_sample_rate=args.target_sample_rate,
+        max_label_length=args.max_label_length,
+        augmentation_names=list(args.audio_augmentations or []),
+        augmentation_probability=args.augmentation_probability,
+        seed=args.seed,
     )
 
     def compute_metrics(eval_pred: Any) -> Dict[str, float]:
