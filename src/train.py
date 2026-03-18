@@ -35,6 +35,9 @@ MAX_VALID_FRET = 24
 MAX_AUDIO_LOAD_ATTEMPTS = 8
 DEFAULT_AUGMENTATION_PROBABILITY = 0.5
 PITCH_SHIFT_CANDIDATES = (-3, -2, -1, 1, 2, 3)
+TEMPO_SCALE_FACTORS = (0.9, 0.95, 1.05, 1.1)
+MIN_AUGMENTED_TEMPO = 60
+MAX_AUGMENTED_TEMPO = 220
 
 
 def parse_args() -> argparse.Namespace:
@@ -89,7 +92,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Optional train-time audio augmentation names to apply after chunk loading, "
-            "e.g. --audio_augmentations pitch_shift or --audio_augmentations noop."
+            "e.g. --audio_augmentations pitch_shift tempo_scale or --audio_augmentations noop."
         ),
     )
     parser.add_argument(
@@ -316,6 +319,7 @@ def build_audio_augmentation_pipeline(augmentation_names: Optional[Sequence[str]
     ] = {
         "noop": apply_noop_audio_augmentation,
         "pitch_shift": apply_pitch_shift_augmentation,
+        "tempo_scale": apply_noop_audio_augmentation,
     }
     resolved_names = list(augmentation_names or [])
     unknown_names = sorted(name for name in resolved_names if name not in registry)
@@ -731,6 +735,81 @@ def apply_audio_pitch_shift(audio_array: Sequence[float], sample_rate: int, semi
     except Exception as exc:
         raise RuntimeError(
             "Pitch shift augmentation requires torchaudio or librosa support in the runtime environment. "
+            f"torchaudio error: {torchaudio_error}; librosa error: {exc}"
+        ) from exc
+
+
+def clamp_augmented_tempo(tempo: int) -> int:
+    return max(MIN_AUGMENTED_TEMPO, min(MAX_AUGMENTED_TEMPO, tempo))
+
+
+def scale_tempo_value(tempo: int, factor: float) -> int:
+    return clamp_augmented_tempo(int(round(float(tempo) * factor)))
+
+
+def rewrite_tempo_tokens(tokens: Sequence[str], factor: float) -> Tuple[List[str], int, int]:
+    original_initial_tempo: Optional[int] = None
+    updated_initial_tempo: Optional[int] = None
+    updated_tokens: List[str] = []
+
+    for token in tokens:
+        if token.startswith("tempo:"):
+            original_tempo = int(token.split(":", 1)[1])
+            updated_tempo = scale_tempo_value(original_tempo, factor)
+            if original_initial_tempo is None:
+                original_initial_tempo = original_tempo
+                updated_initial_tempo = updated_tempo
+            updated_tokens.append(f"tempo:{updated_tempo}")
+            continue
+
+        if is_tempo_change_token(token):
+            original_tempo = extract_tempo_change_value(token)
+            updated_tempo = scale_tempo_value(original_tempo, factor)
+            token_prefix = token.rsplit(":", 1)[0]
+            updated_tokens.append(f"{token_prefix}:{updated_tempo}")
+            continue
+
+        updated_tokens.append(token)
+
+    if original_initial_tempo is None or updated_initial_tempo is None:
+        original_initial_tempo = extract_initial_tempo(tokens)
+        updated_initial_tempo = scale_tempo_value(original_initial_tempo, factor)
+
+    return updated_tokens, original_initial_tempo, updated_initial_tempo
+
+
+def apply_audio_time_scale(audio_array: Sequence[float], sample_rate: int, rate: float) -> List[float]:
+    torchaudio_error: Optional[Exception] = None
+    try:
+        import torch
+        import torchaudio
+
+        if hasattr(torchaudio, "sox_effects") and hasattr(torchaudio.sox_effects, "apply_effects_tensor"):
+            waveform = torch.tensor(list(audio_array), dtype=torch.float32).unsqueeze(0)
+            stretched_waveform, stretched_sample_rate = torchaudio.sox_effects.apply_effects_tensor(
+                waveform,
+                sample_rate,
+                effects=[["tempo", f"{rate:.8f}"]],
+            )
+            if stretched_sample_rate != sample_rate:
+                raise RuntimeError(
+                    f"torchaudio sox tempo effect changed sample rate unexpectedly: {stretched_sample_rate} != {sample_rate}"
+                )
+            return stretched_waveform.squeeze(0).tolist()
+        raise RuntimeError("torchaudio.sox_effects.apply_effects_tensor is unavailable in this runtime.")
+    except Exception as exc:
+        torchaudio_error = exc
+
+    try:
+        import numpy as np
+        import librosa
+
+        waveform_np = np.asarray(list(audio_array), dtype=np.float32)
+        stretched_waveform = librosa.effects.time_stretch(waveform_np, rate=rate)
+        return stretched_waveform.astype(np.float32).tolist()
+    except Exception as exc:
+        raise RuntimeError(
+            "Tempo scaling augmentation requires torchaudio sox effects or librosa support in the runtime environment. "
             f"torchaudio error: {torchaudio_error}; librosa error: {exc}"
         ) from exc
 
@@ -1775,8 +1854,41 @@ class WhisperDataCollator:
             augmented_features.append(updated_feature)
         return augmented_features
 
+    def _maybe_apply_batch_tempo_scale(self, features: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        is_train_batch = bool(features) and bool(features[0].get("is_train"))
+        if not is_train_batch:
+            return [dict(feature) for feature in features]
+        if "tempo_scale" not in set(self.augmentation_names):
+            return [dict(feature) for feature in features]
+        if self.rng.random() >= self.augmentation_probability:
+            return [dict(feature) for feature in features]
+
+        chosen_factor = self.rng.choice(TEMPO_SCALE_FACTORS)
+        augmented_features: List[Dict[str, Any]] = []
+        for feature in features:
+            updated_feature = dict(feature)
+            updated_feature["tokens"] = list(feature["tokens"])
+            updated_feature["audio_array"] = list(feature["audio_array"])
+
+            updated_tokens, original_initial_tempo, updated_initial_tempo = rewrite_tempo_tokens(
+                feature["tokens"], chosen_factor
+            )
+            stretch_rate = float(updated_initial_tempo) / float(original_initial_tempo)
+            updated_feature["tokens"] = updated_tokens
+            updated_feature["text"] = " ".join(updated_tokens)
+            updated_feature["audio_array"] = apply_audio_time_scale(
+                feature["audio_array"], self.target_sample_rate, stretch_rate
+            )
+            if not updated_feature["audio_array"]:
+                raise RuntimeError(
+                    f"Tempo scaling augmentation returned an empty waveform for sample_id={feature['sample_id']}"
+                )
+            augmented_features.append(updated_feature)
+        return augmented_features
+
     def __call__(self, features: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         processed_features = self._maybe_apply_batch_pitch_shift(features)
+        processed_features = self._maybe_apply_batch_tempo_scale(processed_features)
         audio_arrays = [feature["audio_array"] for feature in processed_features]
         batch = self.processor_feature_extractor(
             audio_arrays,
