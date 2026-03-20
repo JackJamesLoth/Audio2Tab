@@ -262,7 +262,7 @@ class AudioAugmentationContext:
 
 @dataclass
 class AudioAugmentationPayload:
-    audio_array: List[float]
+    audio_array: Any
     tokens: List[str]
     text: str
 
@@ -289,7 +289,7 @@ class AudioAugmentationPipeline:
         context: AudioAugmentationContext,
     ) -> AudioAugmentationPayload:
         augmented = AudioAugmentationPayload(
-            audio_array=list(payload.audio_array),
+            audio_array=payload.audio_array,
             tokens=list(payload.tokens),
             text=payload.text,
         )
@@ -306,7 +306,7 @@ def apply_noop_audio_augmentation(
 ) -> AudioAugmentationPayload:
     del sample_rate, rng, context
     return AudioAugmentationPayload(
-        audio_array=list(payload.audio_array),
+        audio_array=payload.audio_array,
         tokens=list(payload.tokens),
         text=payload.text,
     )
@@ -703,20 +703,22 @@ def transpose_chunk_tokens(tokens: Sequence[str], semitone_shift: int) -> List[s
     return shifted_tokens
 
 
-def apply_audio_pitch_shift(audio_array: Sequence[float], sample_rate: int, semitone_shift: int) -> List[float]:
+def apply_audio_pitch_shift(audio_array: Any, sample_rate: int, semitone_shift: int) -> Any:
     torchaudio_error: Optional[Exception] = None
     try:
+        import numpy as np
         import torch
         import torchaudio
 
-        waveform = torch.tensor(list(audio_array), dtype=torch.float32).unsqueeze(0)
+        waveform_np = np.asarray(audio_array, dtype=np.float32)
+        waveform = torch.from_numpy(waveform_np).unsqueeze(0)
         shifted_waveform = torchaudio.functional.pitch_shift(
             waveform,
             sample_rate=sample_rate,
             n_steps=semitone_shift,
             bins_per_octave=12,
         )
-        return shifted_waveform.squeeze(0).tolist()
+        return shifted_waveform.squeeze(0).cpu().numpy().astype(np.float32, copy=False)
     except Exception as exc:
         torchaudio_error = exc
 
@@ -724,14 +726,14 @@ def apply_audio_pitch_shift(audio_array: Sequence[float], sample_rate: int, semi
         import numpy as np
         import librosa
 
-        waveform_np = np.asarray(list(audio_array), dtype=np.float32)
+        waveform_np = np.asarray(audio_array, dtype=np.float32)
         shifted_waveform = librosa.effects.pitch_shift(
             waveform_np,
             sr=sample_rate,
             n_steps=semitone_shift,
             bins_per_octave=12,
         )
-        return shifted_waveform.astype(np.float32).tolist()
+        return np.asarray(shifted_waveform, dtype=np.float32)
     except Exception as exc:
         raise RuntimeError(
             "Pitch shift augmentation requires torchaudio or librosa support in the runtime environment. "
@@ -778,14 +780,16 @@ def rewrite_tempo_tokens(tokens: Sequence[str], factor: float) -> Tuple[List[str
     return updated_tokens, original_initial_tempo, updated_initial_tempo
 
 
-def apply_audio_time_scale(audio_array: Sequence[float], sample_rate: int, rate: float) -> List[float]:
+def apply_audio_time_scale(audio_array: Any, sample_rate: int, rate: float) -> Any:
     torchaudio_error: Optional[Exception] = None
     try:
+        import numpy as np
         import torch
         import torchaudio
 
         if hasattr(torchaudio, "sox_effects") and hasattr(torchaudio.sox_effects, "apply_effects_tensor"):
-            waveform = torch.tensor(list(audio_array), dtype=torch.float32).unsqueeze(0)
+            waveform_np = np.asarray(audio_array, dtype=np.float32)
+            waveform = torch.from_numpy(waveform_np).unsqueeze(0)
             stretched_waveform, stretched_sample_rate = torchaudio.sox_effects.apply_effects_tensor(
                 waveform,
                 sample_rate,
@@ -795,7 +799,7 @@ def apply_audio_time_scale(audio_array: Sequence[float], sample_rate: int, rate:
                 raise RuntimeError(
                     f"torchaudio sox tempo effect changed sample rate unexpectedly: {stretched_sample_rate} != {sample_rate}"
                 )
-            return stretched_waveform.squeeze(0).tolist()
+            return stretched_waveform.squeeze(0).cpu().numpy().astype(np.float32, copy=False)
         raise RuntimeError("torchaudio.sox_effects.apply_effects_tensor is unavailable in this runtime.")
     except Exception as exc:
         torchaudio_error = exc
@@ -804,9 +808,9 @@ def apply_audio_time_scale(audio_array: Sequence[float], sample_rate: int, rate:
         import numpy as np
         import librosa
 
-        waveform_np = np.asarray(list(audio_array), dtype=np.float32)
+        waveform_np = np.asarray(audio_array, dtype=np.float32)
         stretched_waveform = librosa.effects.time_stretch(waveform_np, rate=rate)
-        return stretched_waveform.astype(np.float32).tolist()
+        return np.asarray(stretched_waveform, dtype=np.float32)
     except Exception as exc:
         raise RuntimeError(
             "Tempo scaling augmentation requires torchaudio sox effects or librosa support in the runtime environment. "
@@ -824,7 +828,7 @@ def apply_pitch_shift_augmentation(
     valid_shifts = compute_valid_pitch_shift_values(payload.tokens)
     if not valid_shifts:
         return AudioAugmentationPayload(
-            audio_array=list(payload.audio_array),
+            audio_array=payload.audio_array,
             tokens=list(payload.tokens),
             text=payload.text,
         )
@@ -1053,7 +1057,7 @@ class DadaGPChunkDataset:
             end_time=audio_end_time,
             target_sample_rate=self.target_sample_rate,
         )
-        if not audio_array:
+        if getattr(audio_array, "size", 0) == 0:
             raise RuntimeError(
                 f"Empty audio chunk for sample_id={chunk['sample_id']} audio_path={chunk['audio_path']} "
                 f"start_time={audio_start_time:.4f} end_time={audio_end_time:.4f}"
@@ -1113,7 +1117,7 @@ def load_audio_chunk(
     start_time: float,
     end_time: float,
     target_sample_rate: int,
-) -> List[float]:
+) -> Any:
     """
     Generic audio loader for paired audio chunks.
 
@@ -1130,6 +1134,7 @@ def load_audio_chunk(
         )
 
     try:
+        import numpy as np
         import torchaudio
 
         info = torchaudio.info(str(audio_path))
@@ -1147,8 +1152,8 @@ def load_audio_chunk(
         waveform = waveform.squeeze(0)
         if sample_rate != target_sample_rate:
             waveform = torchaudio.functional.resample(waveform, sample_rate, target_sample_rate)
-        audio = waveform.numpy().astype("float32").tolist()
-        if not audio:
+        audio = waveform.cpu().numpy().astype(np.float32, copy=False)
+        if audio.size == 0:
             raise RuntimeError(
                 f"torchaudio returned an empty audio chunk for '{audio_path}' "
                 f"(start_time={start_time:.4f}, end_time={end_time:.4f})"
@@ -1158,6 +1163,7 @@ def load_audio_chunk(
         pass
 
     try:
+        import numpy as np
         import librosa
 
         audio, _ = librosa.load(
@@ -1172,10 +1178,10 @@ def load_audio_chunk(
                 f"librosa returned an empty audio chunk for '{audio_path}' "
                 f"(start_time={start_time:.4f}, end_time={end_time:.4f})"
             )
-        result = audio.astype("float32").tolist()
-        if not result:
+        result = np.asarray(audio, dtype=np.float32)
+        if result.size == 0:
             raise RuntimeError(
-                f"librosa returned an empty audio list for '{audio_path}' "
+                f"librosa returned an empty audio array for '{audio_path}' "
                 f"(start_time={start_time:.4f}, end_time={end_time:.4f})"
             )
         return result
@@ -1444,6 +1450,13 @@ def build_seq2seq_training_arguments(
 
     if "save_strategy" in supported:
         kwargs["save_strategy"] = "steps"
+
+    if "load_best_model_at_end" in supported:
+        kwargs["load_best_model_at_end"] = True
+    if "metric_for_best_model" in supported:
+        kwargs["metric_for_best_model"] = "eval_loss"
+    if "greater_is_better" in supported:
+        kwargs["greater_is_better"] = False
 
     if "disable_tqdm" in supported:
         kwargs["disable_tqdm"] = True
@@ -1830,46 +1843,43 @@ class WhisperDataCollator:
     def _maybe_apply_batch_pitch_shift(self, features: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
         is_train_batch = bool(features) and bool(features[0].get("is_train"))
         if not is_train_batch:
-            return [dict(feature) for feature in features]
+            return list(features)
         if "pitch_shift" not in set(self.augmentation_names):
-            return [dict(feature) for feature in features]
+            return list(features)
         if self.rng.random() >= self.augmentation_probability:
-            return [dict(feature) for feature in features]
+            return list(features)
 
         chosen_shift, eligible_indices = self._choose_uniform_pitch_shift(features)
         if chosen_shift is None:
-            return [dict(feature) for feature in features]
+            return list(features)
 
         augmented_features: List[Dict[str, Any]] = []
         for index, feature in enumerate(features):
-            updated_feature = dict(feature)
-            updated_feature["tokens"] = list(feature["tokens"])
-            updated_feature["audio_array"] = list(feature["audio_array"])
             if index in eligible_indices:
+                updated_feature = dict(feature)
                 updated_feature["tokens"] = transpose_chunk_tokens(feature["tokens"], chosen_shift)
                 updated_feature["text"] = " ".join(updated_feature["tokens"])
                 updated_feature["audio_array"] = apply_audio_pitch_shift(
                     feature["audio_array"], self.target_sample_rate, chosen_shift
                 )
-            augmented_features.append(updated_feature)
+                augmented_features.append(updated_feature)
+                continue
+            augmented_features.append(feature)
         return augmented_features
 
     def _maybe_apply_batch_tempo_scale(self, features: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
         is_train_batch = bool(features) and bool(features[0].get("is_train"))
         if not is_train_batch:
-            return [dict(feature) for feature in features]
+            return list(features)
         if "tempo_scale" not in set(self.augmentation_names):
-            return [dict(feature) for feature in features]
+            return list(features)
         if self.rng.random() >= self.augmentation_probability:
-            return [dict(feature) for feature in features]
+            return list(features)
 
         chosen_factor = self.rng.choice(TEMPO_SCALE_FACTORS)
         augmented_features: List[Dict[str, Any]] = []
         for feature in features:
             updated_feature = dict(feature)
-            updated_feature["tokens"] = list(feature["tokens"])
-            updated_feature["audio_array"] = list(feature["audio_array"])
-
             updated_tokens, original_initial_tempo, updated_initial_tempo = rewrite_tempo_tokens(
                 feature["tokens"], chosen_factor
             )
@@ -1879,7 +1889,7 @@ class WhisperDataCollator:
             updated_feature["audio_array"] = apply_audio_time_scale(
                 feature["audio_array"], self.target_sample_rate, stretch_rate
             )
-            if not updated_feature["audio_array"]:
+            if getattr(updated_feature["audio_array"], "size", 0) == 0:
                 raise RuntimeError(
                     f"Tempo scaling augmentation returned an empty waveform for sample_id={feature['sample_id']}"
                 )
@@ -1988,6 +1998,11 @@ def save_run_metadata(
         "wandb_tags": args.wandb_tags,
         "wandb_mode": args.wandb_mode,
         "wandb_dir": None if wandb_dir is None else str(wandb_dir),
+        "best_model_policy": {
+            "load_best_model_at_end": True,
+            "metric_for_best_model": "eval_loss",
+            "greater_is_better": False,
+        },
         "resolved_report_to": list(report_to),
         "train_dataset_names": sorted({row["dataset_name"] for row in train_rows}),
         "test_dataset_names": sorted({row["dataset_name"] for row in test_rows}),
