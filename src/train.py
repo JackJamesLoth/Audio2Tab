@@ -36,6 +36,7 @@ MAX_AUDIO_LOAD_ATTEMPTS = 8
 DEFAULT_AUGMENTATION_PROBABILITY = 0.5
 PITCH_SHIFT_CANDIDATES = (-3, -2, -1, 1, 2, 3)
 TEMPO_SCALE_FACTORS = (0.9, 0.95, 1.05, 1.1)
+TEMPO_BPM_DELTA_CANDIDATES = tuple(range(-10, 0)) + tuple(range(1, 11))
 MIN_AUGMENTED_TEMPO = 60
 MAX_AUGMENTED_TEMPO = 220
 
@@ -92,7 +93,8 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Optional train-time audio augmentation names to apply after chunk loading, "
-            "e.g. --audio_augmentations pitch_shift tempo_scale or --audio_augmentations noop."
+            "e.g. --audio_augmentations pitch_shift tempo_scale, "
+            "--audio_augmentations tempo_scale_old, or --audio_augmentations noop."
         ),
     )
     parser.add_argument(
@@ -182,6 +184,14 @@ def parse_args() -> argparse.Namespace:
         default=50,
         help="Number of examples to export when --check_alignment is enabled.",
     )
+    parser.add_argument(
+        "--analyze",
+        action="store_true",
+        help=(
+            "Prepare datasets, export cleaned manifest CSVs based on the rows actually kept after filtering, "
+            "report tempo-change counts, and exit without training."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -247,6 +257,13 @@ def validate_augmentation_probability(probability: float) -> float:
     if probability < 0.0 or probability > 1.0:
         raise ValueError(f"--augmentation_probability must be within [0.0, 1.0], got {probability}.")
     return probability
+
+
+def validate_audio_augmentation_selection(augmentation_names: Optional[Sequence[str]]) -> List[str]:
+    resolved_names = list(augmentation_names or [])
+    if "tempo_scale" in resolved_names and "tempo_scale_old" in resolved_names:
+        raise ValueError("Use either 'tempo_scale' or 'tempo_scale_old', not both at the same time.")
+    return resolved_names
 
 
 @dataclass(frozen=True)
@@ -320,6 +337,7 @@ def build_audio_augmentation_pipeline(augmentation_names: Optional[Sequence[str]
         "noop": apply_noop_audio_augmentation,
         "pitch_shift": apply_pitch_shift_augmentation,
         "tempo_scale": apply_noop_audio_augmentation,
+        "tempo_scale_old": apply_noop_audio_augmentation,
     }
     resolved_names = list(augmentation_names or [])
     unknown_names = sorted(name for name in resolved_names if name not in registry)
@@ -374,6 +392,48 @@ def maybe_limit_rows_for_dev(
     if dev_max_files <= 0:
         raise ValueError("--dev_max_files must be positive when --dev is used.")
     return list(rows[:dev_max_files])
+
+
+def manifest_output_path(manifest_path: Path, suffix: str) -> Path:
+    return manifest_path.with_name(f"{manifest_path.stem}{suffix}{manifest_path.suffix}")
+
+
+def write_manifest_csv(path: Path, rows: Sequence[Dict[str, str]], fieldnames: Sequence[str]) -> None:
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(fieldnames), extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({field: row.get(field, "") for field in fieldnames})
+
+
+def song_has_tempo_changes(song: "NormalizedDadaGPSong") -> bool:
+    return any(is_tempo_change_token(token) for token in song.full_tokens_for_vocab)
+
+
+def export_analysis_manifests(
+    manifest_path: Path,
+    kept_rows: Sequence[Dict[str, str]],
+    kept_songs: Sequence["NormalizedDadaGPSong"],
+    fieldnames: Sequence[str],
+) -> Tuple[Path, Path, int, int, int]:
+    clean_rows = list(kept_rows)
+    clean_path = manifest_output_path(manifest_path, "_clean")
+
+    sample_ids_with_tempo_changes = {
+        song.sample_id for song in kept_songs if song_has_tempo_changes(song)
+    }
+    clean_no_tempo_rows = [
+        row for row in clean_rows if row.get("sample_id") not in sample_ids_with_tempo_changes
+    ]
+    clean_no_tempo_path = manifest_output_path(manifest_path, "_clean_notempochanges")
+
+    write_manifest_csv(clean_path, clean_rows, fieldnames)
+    write_manifest_csv(clean_no_tempo_path, clean_no_tempo_rows, fieldnames)
+
+    total_kept = len(clean_rows)
+    total_with_tempo_changes = len(sample_ids_with_tempo_changes)
+    total_without_tempo_changes = len(clean_no_tempo_rows)
+    return clean_path, clean_no_tempo_path, total_kept, total_with_tempo_changes, total_without_tempo_changes
 
 
 def load_dadagp_tokens_from_path(tab_path: Path) -> List[str]:
@@ -745,11 +805,47 @@ def clamp_augmented_tempo(tempo: int) -> int:
     return max(MIN_AUGMENTED_TEMPO, min(MAX_AUGMENTED_TEMPO, tempo))
 
 
+def shift_tempo_value(tempo: int, bpm_delta: int) -> int:
+    return clamp_augmented_tempo(int(tempo) + int(bpm_delta))
+
+
 def scale_tempo_value(tempo: int, factor: float) -> int:
-    return clamp_augmented_tempo(int(round(float(tempo) * factor)))
+    scaled_tempo = int(round(float(tempo) * float(factor)))
+    return clamp_augmented_tempo(scaled_tempo)
 
 
-def rewrite_tempo_tokens(tokens: Sequence[str], factor: float) -> Tuple[List[str], int, int]:
+def rewrite_tempo_tokens(tokens: Sequence[str], bpm_delta: int) -> Tuple[List[str], int, int]:
+    original_initial_tempo: Optional[int] = None
+    updated_initial_tempo: Optional[int] = None
+    updated_tokens: List[str] = []
+
+    for token in tokens:
+        if token.startswith("tempo:"):
+            original_tempo = int(token.split(":", 1)[1])
+            updated_tempo = shift_tempo_value(original_tempo, bpm_delta)
+            if original_initial_tempo is None:
+                original_initial_tempo = original_tempo
+                updated_initial_tempo = updated_tempo
+            updated_tokens.append(f"tempo:{updated_tempo}")
+            continue
+
+        if is_tempo_change_token(token):
+            original_tempo = extract_tempo_change_value(token)
+            updated_tempo = shift_tempo_value(original_tempo, bpm_delta)
+            token_prefix = token.rsplit(":", 1)[0]
+            updated_tokens.append(f"{token_prefix}:{updated_tempo}")
+            continue
+
+        updated_tokens.append(token)
+
+    if original_initial_tempo is None or updated_initial_tempo is None:
+        original_initial_tempo = extract_initial_tempo(tokens)
+        updated_initial_tempo = shift_tempo_value(original_initial_tempo, bpm_delta)
+
+    return updated_tokens, original_initial_tempo, updated_initial_tempo
+
+
+def rewrite_tempo_tokens_with_factor(tokens: Sequence[str], factor: float) -> Tuple[List[str], int, int]:
     original_initial_tempo: Optional[int] = None
     updated_initial_tempo: Optional[int] = None
     updated_tokens: List[str] = []
@@ -1876,11 +1972,40 @@ class WhisperDataCollator:
         if self.rng.random() >= self.augmentation_probability:
             return list(features)
 
-        chosen_factor = self.rng.choice(TEMPO_SCALE_FACTORS)
+        chosen_bpm_delta = self.rng.choice(TEMPO_BPM_DELTA_CANDIDATES)
         augmented_features: List[Dict[str, Any]] = []
         for feature in features:
             updated_feature = dict(feature)
             updated_tokens, original_initial_tempo, updated_initial_tempo = rewrite_tempo_tokens(
+                feature["tokens"], chosen_bpm_delta
+            )
+            stretch_rate = float(updated_initial_tempo) / float(original_initial_tempo)
+            updated_feature["tokens"] = updated_tokens
+            updated_feature["text"] = " ".join(updated_tokens)
+            updated_feature["audio_array"] = apply_audio_time_scale(
+                feature["audio_array"], self.target_sample_rate, stretch_rate
+            )
+            if getattr(updated_feature["audio_array"], "size", 0) == 0:
+                raise RuntimeError(
+                    f"Tempo scaling augmentation returned an empty waveform for sample_id={feature['sample_id']}"
+                )
+            augmented_features.append(updated_feature)
+        return augmented_features
+
+    def _maybe_apply_batch_tempo_scale_old(self, features: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        is_train_batch = bool(features) and bool(features[0].get("is_train"))
+        if not is_train_batch:
+            return list(features)
+        if "tempo_scale_old" not in set(self.augmentation_names):
+            return list(features)
+        if self.rng.random() >= self.augmentation_probability:
+            return list(features)
+
+        chosen_factor = self.rng.choice(TEMPO_SCALE_FACTORS)
+        augmented_features: List[Dict[str, Any]] = []
+        for feature in features:
+            updated_feature = dict(feature)
+            updated_tokens, original_initial_tempo, updated_initial_tempo = rewrite_tempo_tokens_with_factor(
                 feature["tokens"], chosen_factor
             )
             stretch_rate = float(updated_initial_tempo) / float(original_initial_tempo)
@@ -1899,6 +2024,7 @@ class WhisperDataCollator:
     def __call__(self, features: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         processed_features = self._maybe_apply_batch_pitch_shift(features)
         processed_features = self._maybe_apply_batch_tempo_scale(processed_features)
+        processed_features = self._maybe_apply_batch_tempo_scale_old(processed_features)
         audio_arrays = [feature["audio_array"] for feature in processed_features]
         batch = self.processor_feature_extractor(
             audio_arrays,
@@ -2020,6 +2146,7 @@ def main() -> None:
 
     args = parse_args()
     args.augmentation_probability = validate_augmentation_probability(args.augmentation_probability)
+    args.audio_augmentations = validate_audio_augmentation_selection(args.audio_augmentations)
     set_global_seed(args.seed)
 
     manifest_path = Path(args.manifest_csv).expanduser().resolve()
@@ -2027,6 +2154,7 @@ def main() -> None:
     ensure_directory(output_dir, overwrite=args.overwrite_output_dir)
 
     rows = read_manifest_csv(manifest_path)
+    manifest_fieldnames = list(rows[0].keys())
     train_rows, test_rows = split_manifest_rows(rows, args.train_split, args.test_split)
     train_rows = maybe_limit_rows_for_dev(train_rows, args.train_split, args.dev, args.dev_max_files)
     test_rows = maybe_limit_rows_for_dev(test_rows, args.test_split, args.dev, args.dev_max_files)
@@ -2048,18 +2176,6 @@ def main() -> None:
     )
     valid_token_set = extract_valid_token_set(tokenizer)
     build_audio_augmentation_pipeline(args.audio_augmentations)
-
-    print('Getting feature extractor...')
-    feature_extractor = imports["WhisperFeatureExtractor"](
-        feature_size=80,
-        sampling_rate=args.target_sample_rate,
-        hop_length=160,
-        chunk_length=int(max(args.max_audio_seconds, 30)),
-        n_fft=400,
-        padding_value=0.0,
-        return_attention_mask=False,
-    )
-    feature_extractor.save_pretrained(str(output_dir / "feature_extractor"))
 
     print('Getting datasets...')
     train_dataset = DadaGPChunkDataset(
@@ -2089,6 +2205,29 @@ def main() -> None:
     print(f"Train dataset items: {len(train_dataset)}")
     print(f"Eval dataset items: {len(test_dataset)}")
 
+    if args.analyze:
+        kept_rows = list(train_dataset.rows) + list(test_dataset.rows)
+        kept_songs = list(train_dataset.songs) + list(test_dataset.songs)
+        (
+            clean_path,
+            clean_no_tempo_path,
+            total_kept,
+            total_with_tempo_changes,
+            total_without_tempo_changes,
+        ) = export_analysis_manifests(
+            manifest_path=manifest_path,
+            kept_rows=kept_rows,
+            kept_songs=kept_songs,
+            fieldnames=manifest_fieldnames,
+        )
+        print("Analysis complete.")
+        print(f"Total kept files: {total_kept}")
+        print(f"Files with tempo changes: {total_with_tempo_changes}")
+        print(f"Files without tempo changes: {total_without_tempo_changes}")
+        print(f"Clean manifest: {clean_path}")
+        print(f"Clean manifest without tempo changes: {clean_no_tempo_path}")
+        return
+
     if args.check_alignment:
         export_alignment_examples(
             dataset=train_dataset,
@@ -2097,6 +2236,18 @@ def main() -> None:
             max_examples=args.check_alignment_count,
         )
         return
+
+    print('Getting feature extractor...')
+    feature_extractor = imports["WhisperFeatureExtractor"](
+        feature_size=80,
+        sampling_rate=args.target_sample_rate,
+        hop_length=160,
+        chunk_length=int(max(args.max_audio_seconds, 30)),
+        n_fft=400,
+        padding_value=0.0,
+        return_attention_mask=False,
+    )
+    feature_extractor.save_pretrained(str(output_dir / "feature_extractor"))
 
     print('Getting model...')
     model = imports["WhisperForConditionalGeneration"].from_pretrained(args.model_name_or_path)
