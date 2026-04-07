@@ -1,5 +1,6 @@
 import argparse
 import array
+import bisect
 import csv
 import inspect
 import json
@@ -45,7 +46,15 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train Whisper on DadaGP transcriptions from a CSV manifest.")
     parser.add_argument("--manifest_csv", type=str, required=True, help="CSV containing tab/audio pairs.")
     parser.add_argument("--train_split", type=str, default="train", help="Manifest split label for training rows.")
-    parser.add_argument("--test_split", type=str, default="test", help="Manifest split label for evaluation rows.")
+    parser.add_argument(
+        "--test_split",
+        type=str,
+        default=None,
+        help=(
+            "Manifest split label for evaluation rows. If omitted, evaluation defaults to the manifest's "
+            "'validation' split, falling back to 'val'."
+        ),
+    )
     parser.add_argument(
         "--model_name_or_path",
         type=str,
@@ -71,10 +80,25 @@ def parse_args() -> argparse.Namespace:
         help="JSON file containing the full allowed token list used for tokenizer creation and validation.",
     )
     parser.add_argument(
+        "--ignore_token_list_path",
+        type=str,
+        default=None,
+        help=(
+            "Optional JSON file of exact tokens to remove from annotations in memory during training/eval "
+            "dataset preparation, including attached param tokens for ignored nfx/bfx effects."
+        ),
+    )
+    parser.add_argument(
         "--max_audio_seconds",
         type=float,
         default=DEFAULT_MAX_AUDIO_SECONDS,
         help="Minimum target chunk duration in seconds before allowing the last event to end.",
+    )
+    parser.add_argument(
+        "--eval_hop_seconds",
+        type=float,
+        default=DEFAULT_MAX_AUDIO_SECONDS,
+        help="Hop size in seconds between evaluation chunk start targets when sweeping across a whole song.",
     )
     parser.add_argument(
         "--target_sample_rate",
@@ -259,6 +283,12 @@ def validate_augmentation_probability(probability: float) -> float:
     return probability
 
 
+def validate_eval_hop_seconds(value: float) -> float:
+    if value <= 0.0:
+        raise ValueError(f"--eval_hop_seconds must be positive, got {value}.")
+    return value
+
+
 def validate_audio_augmentation_selection(augmentation_names: Optional[Sequence[str]]) -> List[str]:
     resolved_names = list(augmentation_names or [])
     if "tempo_scale" in resolved_names and "tempo_scale_old" in resolved_names:
@@ -381,6 +411,22 @@ def split_manifest_rows(
     return train_rows, test_rows
 
 
+def resolve_eval_split(rows: Sequence[Dict[str, str]], requested_test_split: Optional[str]) -> str:
+    if requested_test_split is not None:
+        return requested_test_split
+
+    available_splits = {str(row.get("split", "")).strip() for row in rows if str(row.get("split", "")).strip()}
+    for candidate in ("validation", "val"):
+        if candidate in available_splits:
+            return candidate
+
+    available_display = ", ".join(sorted(available_splits)) if available_splits else "<none>"
+    raise ValueError(
+        "No evaluation split could be resolved automatically. Expected manifest split 'validation' or 'val', "
+        f"but found: {available_display}. Pass --test_split explicitly to use another split label."
+    )
+
+
 def maybe_limit_rows_for_dev(
     rows: Sequence[Dict[str, str]],
     split_name: str,
@@ -479,7 +525,9 @@ class NormalizedDadaGPSong:
     downtune_value: int
 
 
-def normalize_dadagp_song(record: Dict[str, str]) -> NormalizedDadaGPSong:
+def normalize_dadagp_song(
+    record: Dict[str, str], ignored_training_tokens: Optional[Sequence[str]] = None
+) -> NormalizedDadaGPSong:
     tab_path = Path(record["tab_path"]).expanduser().resolve()
     if not tab_path.exists():
         raise FileNotFoundError(f"Tab path does not exist: '{tab_path}'")
@@ -489,6 +537,7 @@ def normalize_dadagp_song(record: Dict[str, str]) -> NormalizedDadaGPSong:
     raw_tokens = [normalize_token(token) for token in raw_tokens]
     raw_tokens, downtune_value = validate_and_remove_downtune_token(raw_tokens)
     raw_tokens = expand_repeat_tokens(raw_tokens)
+    raw_tokens = filter_training_only_tokens(raw_tokens, ignored_training_tokens)
     global_header_tokens, body_tokens = split_global_header(raw_tokens)
     filtered_header = [
         token for token in global_header_tokens if not any(token.startswith(prefix) for prefix in REMOVED_HEADER_PREFIXES)
@@ -549,6 +598,41 @@ def should_keep_token_for_training(token: str) -> bool:
     if token == "unknown":
         return False
     return True
+
+
+def is_effect_token(token: str) -> bool:
+    return token.startswith("nfx:") or token.startswith("bfx:")
+
+
+def is_param_token(token: str) -> bool:
+    return token.startswith("param:")
+
+
+def filter_training_only_tokens(
+    tokens: Sequence[str], ignored_training_tokens: Optional[Sequence[str]]
+) -> List[str]:
+    ignored_lookup = set(ignored_training_tokens or [])
+    if not ignored_lookup:
+        return list(tokens)
+
+    filtered_tokens: List[str] = []
+    skip_attached_params = False
+
+    for token in tokens:
+        if token in ignored_lookup:
+            skip_attached_params = is_effect_token(token)
+            continue
+
+        if is_param_token(token):
+            if skip_attached_params:
+                continue
+            filtered_tokens.append(token)
+            continue
+
+        skip_attached_params = False
+        filtered_tokens.append(token)
+
+    return filtered_tokens
 
 
 def split_global_header(tokens: Sequence[str]) -> Tuple[List[str], List[str]]:
@@ -1019,6 +1103,17 @@ def sample_chunk(
     else:
         start_body_index = song.note_start_indices[deterministic_index % len(song.note_start_indices)]
 
+    return build_chunk_from_start_body_index(song, min_duration_seconds, start_body_index)
+
+
+def build_chunk_from_start_body_index(
+    song: NormalizedDadaGPSong,
+    min_duration_seconds: float,
+    start_body_index: int,
+) -> Dict[str, Any]:
+    if start_body_index < 0 or start_body_index >= len(song.body_tokens):
+        raise IndexError(f"Invalid body token start index {start_body_index} for sample_id={song.sample_id}")
+
     start_time = song.body_token_times[start_body_index]
     target_end = start_time + min_duration_seconds
     end_body_index = len(song.body_tokens)
@@ -1058,6 +1153,92 @@ def sample_chunk(
     }
 
 
+def find_closest_later_note_index(song: NormalizedDadaGPSong, current_note_index: int, target_time: float) -> Optional[int]:
+    if current_note_index >= len(song.note_start_indices) - 1:
+        return None
+
+    note_times = [song.body_token_times[index] for index in song.note_start_indices]
+    search_start = current_note_index + 1
+    insertion = bisect.bisect_left(note_times, target_time, lo=search_start)
+    candidate_indices: List[int] = []
+    if insertion < len(note_times):
+        candidate_indices.append(insertion)
+    if insertion - 1 >= search_start:
+        candidate_indices.append(insertion - 1)
+
+    if not candidate_indices:
+        return None
+
+    return min(candidate_indices, key=lambda index: (abs(note_times[index] - target_time), note_times[index]))
+
+
+def build_eval_chunk_schedule(
+    song: NormalizedDadaGPSong,
+    min_duration_seconds: float,
+    eval_hop_seconds: float,
+) -> List[int]:
+    if not song.note_start_indices:
+        return []
+
+    scheduled_note_indices = [0]
+    current_note_index = 0
+
+    while True:
+        current_start_body_index = song.note_start_indices[current_note_index]
+        current_chunk = build_chunk_from_start_body_index(song, min_duration_seconds, current_start_body_index)
+        if current_chunk["end_time"] >= song.total_duration_seconds:
+            break
+
+        current_start_time = song.body_token_times[current_start_body_index]
+        target_time = current_start_time + eval_hop_seconds
+        next_note_index = find_closest_later_note_index(song, current_note_index, target_time)
+        if next_note_index is None or next_note_index <= current_note_index:
+            break
+
+        scheduled_note_indices.append(next_note_index)
+        current_note_index = next_note_index
+
+    return scheduled_note_indices
+
+
+def find_first_note_after_time(song: NormalizedDadaGPSong, current_note_index: int, target_time: float) -> Optional[int]:
+    if current_note_index >= len(song.note_start_indices) - 1:
+        return None
+
+    note_times = [song.body_token_times[index] for index in song.note_start_indices]
+    search_start = current_note_index + 1
+    next_note_index = bisect.bisect(note_times, target_time, lo=search_start)
+    if next_note_index >= len(note_times):
+        return None
+    return next_note_index
+
+
+def build_full_coverage_eval_chunk_schedule(
+    song: NormalizedDadaGPSong,
+    min_duration_seconds: float,
+) -> List[int]:
+    if not song.note_start_indices:
+        return []
+
+    scheduled_note_indices = [0]
+    current_note_index = 0
+
+    while True:
+        current_start_body_index = song.note_start_indices[current_note_index]
+        current_chunk = build_chunk_from_start_body_index(song, min_duration_seconds, current_start_body_index)
+        if current_chunk["end_time"] >= song.total_duration_seconds:
+            break
+
+        next_note_index = find_first_note_after_time(song, current_note_index, current_chunk["end_time"])
+        if next_note_index is None or next_note_index <= current_note_index:
+            break
+
+        scheduled_note_indices.append(next_note_index)
+        current_note_index = next_note_index
+
+    return scheduled_note_indices
+
+
 def resolve_tempo_before_index(tokens: Sequence[str], index: int, initial_tempo: int) -> int:
     tempo = initial_tempo
     for token in tokens[: index + 1]:
@@ -1088,9 +1269,12 @@ class DadaGPChunkDataset:
         seed: int,
         split_name: str,
         is_train: bool,
+        eval_hop_seconds: float,
+        eval_schedule_mode: str = "hop",
         shift_audio: bool = False,
         verbose: bool = False,
         valid_token_set: Optional[Sequence[str]] = None,
+        ignored_training_tokens: Optional[Sequence[str]] = None,
     ) -> None:
         self.rows = list(rows)
         self.min_duration_seconds = min_duration_seconds
@@ -1098,10 +1282,14 @@ class DadaGPChunkDataset:
         self.max_label_length = max_label_length
         self.split_name = split_name
         self.is_train = is_train
+        self.eval_hop_seconds = eval_hop_seconds
+        self.eval_schedule_mode = eval_schedule_mode
         self.shift_audio = shift_audio
         self.verbose = verbose
         self.valid_token_set = set(valid_token_set) if valid_token_set is not None else None
+        self.ignored_training_tokens = list(ignored_training_tokens or [])
         self.rows, self.songs = self._load_valid_songs(self.rows)
+        self.eval_chunk_index = self._build_eval_chunk_index()
         self.rng = random.Random(seed)
 
         if not self.songs:
@@ -1110,14 +1298,16 @@ class DadaGPChunkDataset:
             raise ValueError("--max_label_length must be at least 2 so labels can contain content plus EOS.")
 
     def __len__(self) -> int:
-        return len(self.songs)
+        if self.is_train:
+            return len(self.songs)
+        return len(self.eval_chunk_index)
 
     def __getitem__(self, index: int) -> Dict[str, Any]:
         for attempt in range(MAX_AUDIO_LOAD_ATTEMPTS):
             candidate_index = self._resolve_candidate_index(index, attempt)
-            song = self.songs[candidate_index]
+            song_index, song, row = self._resolve_dataset_entry(candidate_index)
             try:
-                return self._build_item(candidate_index, song)
+                return self._build_item(candidate_index, song_index, song, row)
             except RuntimeError as exc:
                 emit_verbose_warning(
                     self.verbose,
@@ -1135,20 +1325,34 @@ class DadaGPChunkDataset:
             return index
         if self.is_train:
             return self.rng.randrange(len(self.songs))
-        return (index + attempt) % len(self.songs)
+        return (index + attempt) % len(self.eval_chunk_index)
 
-    def _build_item(self, index: int, song: NormalizedDadaGPSong) -> Dict[str, Any]:
+    def _resolve_dataset_entry(self, index: int) -> Tuple[int, NormalizedDadaGPSong, Dict[str, str]]:
+        if self.is_train:
+            song_index = index
+        else:
+            song_index, _ = self.eval_chunk_index[index]
+        return song_index, self.songs[song_index], self.rows[song_index]
+
+    def _build_item(
+        self,
+        index: int,
+        song_index: int,
+        song: NormalizedDadaGPSong,
+        row: Dict[str, str],
+    ) -> Dict[str, Any]:
         if self.is_train:
             chunk = sample_chunk(song, self.min_duration_seconds, self.rng)
         else:
-            eval_rng = random.Random(index)
-            chunk = sample_chunk(song, self.min_duration_seconds, eval_rng, deterministic_index=index)
+            _, note_schedule_index = self.eval_chunk_index[index]
+            start_body_index = song.note_start_indices[note_schedule_index]
+            chunk = build_chunk_from_start_body_index(song, self.min_duration_seconds, start_body_index)
 
         audio_shift_seconds = compute_audio_shift_seconds(song.initial_tempo) if self.shift_audio else 0.0
         audio_start_time = chunk["start_time"] + audio_shift_seconds
         audio_end_time = chunk["end_time"] + audio_shift_seconds
         audio_array = load_audio_chunk(
-            record=self.rows[index],
+            record=row,
             start_time=audio_start_time,
             end_time=audio_end_time,
             target_sample_rate=self.target_sample_rate,
@@ -1174,6 +1378,30 @@ class DadaGPChunkDataset:
             "is_train": self.is_train,
         }
 
+    def _build_eval_chunk_index(self) -> List[Tuple[int, int]]:
+        if self.is_train:
+            return []
+
+        index_map: List[Tuple[int, int]] = []
+        for song_index, song in enumerate(self.songs):
+            if self.eval_schedule_mode == "hop":
+                schedule = build_eval_chunk_schedule(
+                    song,
+                    min_duration_seconds=self.min_duration_seconds,
+                    eval_hop_seconds=self.eval_hop_seconds,
+                )
+            elif self.eval_schedule_mode == "full_coverage":
+                schedule = build_full_coverage_eval_chunk_schedule(
+                    song,
+                    min_duration_seconds=self.min_duration_seconds,
+                )
+            else:
+                raise ValueError(f"Unsupported eval_schedule_mode: {self.eval_schedule_mode}")
+
+            for note_schedule_index in schedule:
+                index_map.append((song_index, note_schedule_index))
+        return index_map
+
     def _load_valid_songs(
         self, rows: Sequence[Dict[str, str]]
     ) -> Tuple[List[Dict[str, str]], List[NormalizedDadaGPSong]]:
@@ -1182,7 +1410,7 @@ class DadaGPChunkDataset:
 
         for row in progress_iterable(rows, description=f"Preparing {self.split_name} dataset", total=len(rows)):
             try:
-                song = normalize_dadagp_song(row)
+                song = normalize_dadagp_song(row, ignored_training_tokens=self.ignored_training_tokens)
             except Exception as exc:
                 emit_verbose_warning(
                     self.verbose,
@@ -1338,23 +1566,9 @@ def build_or_load_tokenizer(
 
 
 def load_vocab_from_json(path: Path) -> List[str]:
-    with path.open("r", encoding="utf-8") as handle:
-        payload = json.load(handle)
-
-    if isinstance(payload, dict):
-        if "tokens" not in payload:
-            raise ValueError(f"Token list JSON '{path}' must contain a top-level 'tokens' key when using an object.")
-        payload = payload["tokens"]
-
-    if not isinstance(payload, list):
-        raise ValueError(f"Token list JSON '{path}' must be a list of tokens or an object with a 'tokens' list.")
-
     vocab: List[str] = []
     seen = set()
-    for item in payload:
-        if not isinstance(item, str):
-            raise ValueError(f"Token list JSON '{path}' contains a non-string token: {item!r}")
-        token = normalize_token(item.strip())
+    for token in load_token_list_json(path):
         if not should_keep_token_for_training(token):
             continue
         if token not in seen:
@@ -1379,6 +1593,51 @@ def extract_valid_token_set(tokenizer: Any) -> List[str]:
     vocab = tokenizer.get_vocab()
     special_tokens = set(tokenizer.all_special_tokens)
     return [token for token in vocab.keys() if token not in special_tokens]
+
+
+def load_token_list_json(path: Path) -> List[str]:
+    with path.open("r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+
+    if isinstance(payload, dict):
+        if "tokens" not in payload:
+            raise ValueError(f"Token list JSON '{path}' must contain a top-level 'tokens' key when using an object.")
+        payload = payload["tokens"]
+
+    if not isinstance(payload, list):
+        raise ValueError(f"Token list JSON '{path}' must be a list of tokens or an object with a 'tokens' list.")
+
+    normalized_tokens: List[str] = []
+    for item in payload:
+        if not isinstance(item, str):
+            raise ValueError(f"Token list JSON '{path}' contains a non-string token: {item!r}")
+        token = normalize_token(item.strip())
+        if token:
+            normalized_tokens.append(token)
+    return normalized_tokens
+
+
+def load_ignored_training_tokens(ignore_token_list_path: Optional[Path], known_token_set: Sequence[str]) -> List[str]:
+    if ignore_token_list_path is None:
+        return []
+
+    ignored_tokens: List[str] = []
+    seen = set()
+    for token in load_token_list_json(ignore_token_list_path):
+        if token not in seen:
+            seen.add(token)
+            ignored_tokens.append(token)
+
+    known_lookup = set(known_token_set)
+    unknown_tokens = sorted(token for token in ignored_tokens if token not in known_lookup)
+    if unknown_tokens:
+        preview = ", ".join(unknown_tokens[:20])
+        raise ValueError(
+            f"Ignore token list '{ignore_token_list_path}' contains tokens not present in the known token set: "
+            f"{preview}"
+        )
+
+    return ignored_tokens
 
 
 def emit_verbose_warning(verbose: bool, message: str) -> None:
@@ -2099,16 +2358,22 @@ def save_run_metadata(
     test_rows: Sequence[Dict[str, str]],
     report_to: Sequence[str],
     wandb_dir: Optional[Path],
+    resolved_test_split: str,
+    ignored_training_tokens: Sequence[str],
 ) -> None:
     metadata = {
         "manifest_csv": args.manifest_csv,
         "train_split": args.train_split,
-        "test_split": args.test_split,
+        "test_split": resolved_test_split,
+        "requested_test_split": args.test_split,
         "dev": args.dev,
         "dev_max_files": args.dev_max_files,
         "model_name_or_path": args.model_name_or_path,
         "token_list_path": args.token_list_path,
+        "ignore_token_list_path": args.ignore_token_list_path,
+        "num_ignored_training_tokens": len(ignored_training_tokens),
         "max_audio_seconds": args.max_audio_seconds,
+        "eval_hop_seconds": args.eval_hop_seconds,
         "target_sample_rate": args.target_sample_rate,
         "shift_audio": args.shift_audio,
         "audio_augmentations": list(args.audio_augmentations or []),
@@ -2146,6 +2411,7 @@ def main() -> None:
 
     args = parse_args()
     args.augmentation_probability = validate_augmentation_probability(args.augmentation_probability)
+    args.eval_hop_seconds = validate_eval_hop_seconds(args.eval_hop_seconds)
     args.audio_augmentations = validate_audio_augmentation_selection(args.audio_augmentations)
     set_global_seed(args.seed)
 
@@ -2155,9 +2421,10 @@ def main() -> None:
 
     rows = read_manifest_csv(manifest_path)
     manifest_fieldnames = list(rows[0].keys())
-    train_rows, test_rows = split_manifest_rows(rows, args.train_split, args.test_split)
+    resolved_test_split = resolve_eval_split(rows, args.test_split)
+    train_rows, test_rows = split_manifest_rows(rows, args.train_split, resolved_test_split)
     train_rows = maybe_limit_rows_for_dev(train_rows, args.train_split, args.dev, args.dev_max_files)
-    test_rows = maybe_limit_rows_for_dev(test_rows, args.test_split, args.dev, args.dev_max_files)
+    test_rows = maybe_limit_rows_for_dev(test_rows, resolved_test_split, args.dev, args.dev_max_files)
 
     print('Getting tokenizer...')
 
@@ -2175,6 +2442,10 @@ def main() -> None:
         imports=imports,
     )
     valid_token_set = extract_valid_token_set(tokenizer)
+    ignored_training_tokens = load_ignored_training_tokens(
+        Path(args.ignore_token_list_path).expanduser().resolve() if args.ignore_token_list_path else None,
+        known_token_set=load_vocab_from_json(Path(args.token_list_path).expanduser().resolve()),
+    )
     build_audio_augmentation_pipeline(args.audio_augmentations)
 
     print('Getting datasets...')
@@ -2186,9 +2457,11 @@ def main() -> None:
         seed=args.seed,
         split_name=args.train_split,
         is_train=True,
+        eval_hop_seconds=args.eval_hop_seconds,
         shift_audio=args.shift_audio,
         verbose=args.verbose,
         valid_token_set=valid_token_set,
+        ignored_training_tokens=ignored_training_tokens,
     )
     test_dataset = DadaGPChunkDataset(
         rows=test_rows,
@@ -2196,11 +2469,13 @@ def main() -> None:
         target_sample_rate=args.target_sample_rate,
         max_label_length=args.max_label_length,
         seed=args.seed,
-        split_name=args.test_split,
+        split_name=resolved_test_split,
         is_train=False,
+        eval_hop_seconds=args.eval_hop_seconds,
         shift_audio=args.shift_audio,
         verbose=args.verbose,
         valid_token_set=valid_token_set,
+        ignored_training_tokens=ignored_training_tokens,
     )
     print(f"Train dataset items: {len(train_dataset)}")
     print(f"Eval dataset items: {len(test_dataset)}")
@@ -2316,6 +2591,8 @@ def main() -> None:
         test_rows=test_rows,
         report_to=report_to,
         wandb_dir=wandb_dir,
+        resolved_test_split=resolved_test_split,
+        ignored_training_tokens=ignored_training_tokens,
     )
     trainer.train(resume_from_checkpoint=args.resume_from_checkpoint)
     trainer.save_model(str(output_dir))

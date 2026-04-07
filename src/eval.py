@@ -1,6 +1,5 @@
 import argparse
 import csv
-import random
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,7 +7,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from infer import lazy_import_inference_modules, resolve_device
 from train import (
-    compute_audio_shift_seconds,
     compute_token_accuracy,
     compute_word_error_rate,
     DadaGPChunkDataset,
@@ -19,12 +17,10 @@ from train import (
     extract_valid_token_set,
     is_note_token,
     is_tempo_change_token,
-    load_audio_chunk,
     maybe_limit_rows_for_dev,
     parse_note_token,
     progress_iterable,
     read_manifest_csv,
-    sample_chunk,
     ticks_per_second,
 )
 
@@ -39,7 +35,6 @@ DEFAULT_PER_DEVICE_EVAL_BATCH_SIZE = 32
 DEFAULT_DATALOADER_NUM_WORKERS = 4
 DEFAULT_NOTE_TIME_TOLERANCE_MS = 50.0
 DEFAULT_NOTE_TICK_TOLERANCE = 96
-DEFAULT_MANIFEST_PASSES = 1
 STANDARD_GUITAR_STRING_PITCHS = {
     1: 64,
     2: 59,
@@ -77,12 +72,6 @@ def parse_args() -> argparse.Namespace:
         nargs="*",
         default=None,
         help="Optional checkpoint identifiers aligned positionally with --checkpoint_paths.",
-    )
-    parser.add_argument(
-        "--manifest_passes",
-        nargs="*",
-        default=None,
-        help="Optional per-manifest evaluation pass counts aligned positionally with --manifest_csvs.",
     )
     parser.add_argument(
         "--output_csv",
@@ -211,26 +200,6 @@ def validate_optional_names(
     return [str(value) if value is not None else None for value in values]
 
 
-def validate_manifest_passes(values: Optional[Sequence[str]], manifests: Sequence[Path]) -> List[int]:
-    if not values:
-        return [DEFAULT_MANIFEST_PASSES] * len(manifests)
-    if len(values) != len(manifests):
-        raise ValueError(
-            f"--manifest_passes must provide exactly one value per manifest when specified: "
-            f"got {len(values)} values for {len(manifests)} manifests."
-        )
-    resolved: List[int] = []
-    for value in values:
-        try:
-            parsed = int(value)
-        except ValueError as exc:
-            raise ValueError(f"--manifest_passes values must be integers, got '{value}'.") from exc
-        if parsed <= 0:
-            raise ValueError(f"--manifest_passes values must be positive integers, got {parsed}.")
-        resolved.append(parsed)
-    return resolved
-
-
 def resolve_checkpoint_resources(
     checkpoint_paths: Sequence[Path],
     checkpoint_names: Sequence[Optional[str]],
@@ -256,15 +225,13 @@ def resolve_checkpoint_resources(
 def resolve_manifest_resources(
     manifest_paths: Sequence[Path],
     manifest_names: Sequence[Optional[str]],
-    manifest_passes: Sequence[int],
 ) -> List[Dict[str, Any]]:
     resolved: List[Dict[str, Any]] = []
-    for manifest_path, manifest_name, manifest_pass_count in zip(manifest_paths, manifest_names, manifest_passes):
+    for manifest_path, manifest_name in zip(manifest_paths, manifest_names):
         resolved.append(
             {
                 "manifest_path": manifest_path,
                 "manifest_id": manifest_name or "",
-                "manifest_passes": manifest_pass_count,
             }
         )
     return resolved
@@ -281,6 +248,7 @@ def build_eval_dataset(
     tokenizer: Any,
     dev: bool,
     dev_max_files: int,
+    eval_hop_seconds: float,
 ) -> DadaGPChunkDataset:
     rows = read_manifest_csv(manifest_path)
     test_rows = [row for row in rows if row.get("split") == test_split]
@@ -296,6 +264,8 @@ def build_eval_dataset(
         seed=seed,
         split_name=test_split,
         is_train=False,
+        eval_hop_seconds=eval_hop_seconds,
+        eval_schedule_mode="full_coverage",
         shift_audio=False,
         verbose=verbose,
         valid_token_set=valid_token_set,
@@ -656,82 +626,6 @@ class EvalDataCollator:
         return batch
 
 
-class MultiPassEvalDataset:
-    def __init__(self, base_dataset: DadaGPChunkDataset, num_passes: int) -> None:
-        if num_passes <= 0:
-            raise ValueError(f"num_passes must be positive, got {num_passes}.")
-        self.base_dataset = base_dataset
-        self.num_passes = num_passes
-        self.base_length = len(base_dataset)
-        self.split_name = base_dataset.split_name
-
-    def __len__(self) -> int:
-        return self.base_length * self.num_passes
-
-    def _build_item_for_virtual_index(self, base_index: int, virtual_index: int) -> Dict[str, Any]:
-        song = self.base_dataset.songs[base_index]
-        if self.base_dataset.is_train:
-            raise ValueError("MultiPassEvalDataset only supports evaluation datasets.")
-
-        eval_rng = random.Random(virtual_index)
-        chunk = sample_chunk(
-            song,
-            self.base_dataset.min_duration_seconds,
-            eval_rng,
-            deterministic_index=virtual_index,
-        )
-
-        audio_shift_seconds = (
-            compute_audio_shift_seconds(song.initial_tempo) if self.base_dataset.shift_audio else 0.0
-        )
-        audio_start_time = chunk["start_time"] + audio_shift_seconds
-        audio_end_time = chunk["end_time"] + audio_shift_seconds
-        audio_array = load_audio_chunk(
-            record=self.base_dataset.rows[base_index],
-            start_time=audio_start_time,
-            end_time=audio_end_time,
-            target_sample_rate=self.base_dataset.target_sample_rate,
-        )
-        if getattr(audio_array, "size", 0) == 0:
-            raise RuntimeError(
-                f"Empty audio chunk for sample_id={chunk['sample_id']} audio_path={chunk['audio_path']} "
-                f"start_time={audio_start_time:.4f} end_time={audio_end_time:.4f}"
-            )
-
-        return {
-            "text": chunk["text"],
-            "tokens": list(chunk["tokens"]),
-            "audio_array": audio_array,
-            "sample_id": chunk["sample_id"],
-            "dataset_name": chunk["dataset_name"],
-            "audio_path": chunk["audio_path"],
-            "tab_path": chunk["tab_path"],
-            "start_time": chunk["start_time"],
-            "end_time": chunk["end_time"],
-            "audio_start_time": audio_start_time,
-            "audio_end_time": audio_end_time,
-            "is_train": False,
-        }
-
-    def __getitem__(self, index: int) -> Dict[str, Any]:
-        if index < 0 or index >= len(self):
-            raise IndexError(index)
-
-        base_index = index % self.base_length
-        pass_index = index // self.base_length
-        for attempt in range(8):
-            candidate_base_index = (base_index + attempt) % self.base_length
-            candidate_virtual_index = candidate_base_index + (pass_index * self.base_length)
-            try:
-                return self._build_item_for_virtual_index(candidate_base_index, candidate_virtual_index)
-            except RuntimeError:
-                continue
-
-        raise RuntimeError(
-            f"Failed to load a valid audio chunk after 8 attempts in split '{self.base_dataset.split_name}'."
-        )
-
-
 def load_eval_model_bundle(
     checkpoint_path: Path,
     tokenizer_dir: Path,
@@ -838,7 +732,6 @@ def build_result_row(
         "manifest_csv": str(manifest_path),
         "manifest_name": manifest_path.name,
         "manifest_id": manifest_resources["manifest_id"],
-        "manifest_passes": manifest_resources["manifest_passes"],
         "checkpoint_path": str(checkpoint_resources["checkpoint_path"]),
         "checkpoint_name": checkpoint_resources["checkpoint_path"].name,
         "checkpoint_id": checkpoint_resources["checkpoint_id"],
@@ -848,6 +741,7 @@ def build_result_row(
         "num_examples": result["num_examples"],
         "device": result["device"],
         "generation_max_length": generation_max_length,
+        "chunking_policy": "full_song_note_aligned",
         "elapsed_seconds": round(float(result["elapsed_seconds"]), 4),
     }
     for metric_name, metric_value in result["metrics"].items():
@@ -879,7 +773,6 @@ def main() -> None:
     manifest_paths = [Path(path).expanduser().resolve() for path in args.manifest_csvs]
     checkpoint_paths = [Path(path).expanduser().resolve() for path in args.checkpoint_paths]
     manifest_names = validate_optional_names(args.manifest_names, manifest_paths, "--manifest_names")
-    manifest_passes = validate_manifest_passes(args.manifest_passes, manifest_paths)
     checkpoint_names = validate_optional_names(args.checkpoint_names, checkpoint_paths, "--checkpoint_names")
     tokenizer_dirs = validate_optional_overrides(args.tokenizer_dirs, checkpoint_paths, "--tokenizer_dirs")
     feature_extractor_dirs = validate_optional_overrides(
@@ -888,7 +781,6 @@ def main() -> None:
     manifest_resources = resolve_manifest_resources(
         manifest_paths=manifest_paths,
         manifest_names=manifest_names,
-        manifest_passes=manifest_passes,
     )
     checkpoint_resources = resolve_checkpoint_resources(
         checkpoint_paths=checkpoint_paths,
@@ -919,8 +811,8 @@ def main() -> None:
                 tokenizer=tokenizer,
                 dev=args.dev,
                 dev_max_files=args.dev_max_files,
+                eval_hop_seconds=args.max_audio_seconds,
             )
-            dataset = MultiPassEvalDataset(dataset, manifest_resource["manifest_passes"])
             result = evaluate_checkpoint_on_dataset(
                 checkpoint_path=checkpoint_resource["checkpoint_path"],
                 tokenizer_dir=checkpoint_resource["tokenizer_dir"],
