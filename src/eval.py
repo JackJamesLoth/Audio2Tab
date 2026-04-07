@@ -600,6 +600,76 @@ def compute_fx_detection_metrics(
     return metrics
 
 
+def extract_chunk_tempo_bpm(text: str, allow_missing: bool) -> Optional[float]:
+    tokens = [token for token in str(text).split() if token]
+    for token in tokens:
+        if token.startswith("tempo:"):
+            tempo_value = token.split(":", 1)[1]
+            try:
+                bpm = float(tempo_value)
+            except ValueError as exc:
+                raise ValueError(f"Malformed tempo token '{token}' in chunk text.") from exc
+            if bpm <= 0.0:
+                raise ValueError(f"Tempo BPM must be positive, got {bpm} from token '{token}'.")
+            return bpm
+    if allow_missing:
+        return None
+    raise ValueError("Missing required tempo token in chunk text.")
+
+
+def reference_chunk_contains_tempo_change(text: str) -> bool:
+    tokens = [token for token in str(text).split() if token]
+    return any(is_tempo_change_token(token) for token in tokens)
+
+
+def is_tempo_within_relative_tolerance(reference_bpm: float, candidate_bpm: float, tolerance: float = 0.04) -> bool:
+    return abs(candidate_bpm - reference_bpm) / reference_bpm <= tolerance
+
+
+def compute_tempo_accuracy_metrics(references: Sequence[str], predictions: Sequence[str]) -> Dict[str, float]:
+    if len(references) != len(predictions):
+        raise ValueError(
+            f"Tempo metrics require aligned references/predictions, got {len(references)} and {len(predictions)}."
+        )
+
+    acc1_hits = 0
+    acc2_hits = 0
+
+    for example_index, (reference_text, prediction_text) in enumerate(zip(references, predictions)):
+        if reference_chunk_contains_tempo_change(reference_text):
+            raise ValueError(
+                "Tempo accuracy metrics do not support tempo-change material. "
+                f"Found a tempo-change token in evaluated reference chunk index {example_index}."
+            )
+
+        reference_bpm = extract_chunk_tempo_bpm(reference_text, allow_missing=False)
+        prediction_bpm = extract_chunk_tempo_bpm(prediction_text, allow_missing=True)
+        if prediction_bpm is None:
+            continue
+
+        if is_tempo_within_relative_tolerance(reference_bpm, prediction_bpm):
+            acc1_hits += 1
+
+        acc2_candidates = (
+            prediction_bpm,
+            prediction_bpm * 2.0,
+            prediction_bpm * 3.0,
+            prediction_bpm / 2.0,
+            prediction_bpm / 3.0,
+        )
+        if any(is_tempo_within_relative_tolerance(reference_bpm, candidate_bpm) for candidate_bpm in acc2_candidates):
+            acc2_hits += 1
+
+    total_examples = len(references)
+    if total_examples == 0:
+        return {"tempo_acc1": 0.0, "tempo_acc2": 0.0}
+
+    return {
+        "tempo_acc1": acc1_hits / total_examples,
+        "tempo_acc2": acc2_hits / total_examples,
+    }
+
+
 def build_eval_metrics(references: Sequence[str], predictions: Sequence[str]) -> Dict[str, float]:
     metrics = {
         "token_accuracy": compute_token_accuracy(references, predictions),
@@ -710,6 +780,12 @@ def evaluate_checkpoint_on_dataset(
             predictions=decoded_predictions,
             note_time_tolerance_ms=note_time_tolerance_ms,
             note_tick_tolerance=note_tick_tolerance,
+        )
+    )
+    metrics.update(
+        compute_tempo_accuracy_metrics(
+            references=decoded_references,
+            predictions=decoded_predictions,
         )
     )
     return {
