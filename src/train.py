@@ -47,6 +47,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--manifest_csv", type=str, required=True, help="CSV containing tab/audio pairs.")
     parser.add_argument("--train_split", type=str, default="train", help="Manifest split label for training rows.")
     parser.add_argument(
+        "--train_on_validation",
+        action="store_true",
+        help=(
+            "Include the manifest's validation/val split in the training rows and use the test split for evaluation. "
+            "When unset, evaluation defaults to validation/val unless --test_split is passed."
+        ),
+    )
+    parser.add_argument(
         "--test_split",
         type=str,
         default=None,
@@ -398,23 +406,7 @@ def read_manifest_csv(path: Path) -> List[Dict[str, str]]:
     return rows
 
 
-def split_manifest_rows(
-    rows: Sequence[Dict[str, str]], train_split: str, test_split: str
-) -> Tuple[List[Dict[str, str]], List[Dict[str, str]]]:
-    train_rows = [row for row in rows if row.get("split") == train_split]
-    test_rows = [row for row in rows if row.get("split") == test_split]
-
-    if not train_rows:
-        raise ValueError(f"No rows found for train split '{train_split}'.")
-    if not test_rows:
-        raise ValueError(f"No rows found for test split '{test_split}'.")
-    return train_rows, test_rows
-
-
-def resolve_eval_split(rows: Sequence[Dict[str, str]], requested_test_split: Optional[str]) -> str:
-    if requested_test_split is not None:
-        return requested_test_split
-
+def resolve_validation_split(rows: Sequence[Dict[str, str]]) -> str:
     available_splits = {str(row.get("split", "")).strip() for row in rows if str(row.get("split", "")).strip()}
     for candidate in ("validation", "val"):
         if candidate in available_splits:
@@ -422,9 +414,39 @@ def resolve_eval_split(rows: Sequence[Dict[str, str]], requested_test_split: Opt
 
     available_display = ", ".join(sorted(available_splits)) if available_splits else "<none>"
     raise ValueError(
-        "No evaluation split could be resolved automatically. Expected manifest split 'validation' or 'val', "
-        f"but found: {available_display}. Pass --test_split explicitly to use another split label."
+        "No validation split could be resolved automatically. Expected manifest split 'validation' or 'val', "
+        f"but found: {available_display}."
     )
+
+
+def resolve_split_assignment(
+    rows: Sequence[Dict[str, str]],
+    train_split: str,
+    requested_eval_split: Optional[str],
+    train_on_validation: bool,
+) -> Tuple[List[Dict[str, str]], List[Dict[str, str]], List[str], str]:
+    train_rows = [row for row in rows if row.get("split") == train_split]
+    if not train_rows:
+        raise ValueError(f"No rows found for train split '{train_split}'.")
+
+    train_split_labels = [train_split]
+    validation_split = resolve_validation_split(rows)
+
+    if train_on_validation:
+        validation_rows = [row for row in rows if row.get("split") == validation_split]
+        if not validation_rows:
+            raise ValueError(f"No rows found for validation split '{validation_split}'.")
+        train_rows = train_rows + validation_rows
+        train_split_labels.append(validation_split)
+        eval_split = requested_eval_split if requested_eval_split is not None else "test"
+    else:
+        eval_split = requested_eval_split if requested_eval_split is not None else validation_split
+
+    eval_rows = [row for row in rows if row.get("split") == eval_split]
+    if not eval_rows:
+        raise ValueError(f"No rows found for evaluation split '{eval_split}'.")
+
+    return train_rows, eval_rows, train_split_labels, eval_split
 
 
 def maybe_limit_rows_for_dev(
@@ -2355,16 +2377,20 @@ def save_run_metadata(
     output_dir: Path,
     args: argparse.Namespace,
     train_rows: Sequence[Dict[str, str]],
-    test_rows: Sequence[Dict[str, str]],
+    eval_rows: Sequence[Dict[str, str]],
     report_to: Sequence[str],
     wandb_dir: Optional[Path],
-    resolved_test_split: str,
+    resolved_train_splits: Sequence[str],
+    resolved_eval_split: str,
     ignored_training_tokens: Sequence[str],
 ) -> None:
     metadata = {
         "manifest_csv": args.manifest_csv,
         "train_split": args.train_split,
-        "test_split": resolved_test_split,
+        "resolved_train_splits": list(resolved_train_splits),
+        "train_on_validation": args.train_on_validation,
+        "eval_split": resolved_eval_split,
+        "test_split": resolved_eval_split,
         "requested_test_split": args.test_split,
         "dev": args.dev,
         "dev_max_files": args.dev_max_files,
@@ -2396,9 +2422,11 @@ def save_run_metadata(
         },
         "resolved_report_to": list(report_to),
         "train_dataset_names": sorted({row["dataset_name"] for row in train_rows}),
-        "test_dataset_names": sorted({row["dataset_name"] for row in test_rows}),
+        "eval_dataset_names": sorted({row["dataset_name"] for row in eval_rows}),
+        "test_dataset_names": sorted({row["dataset_name"] for row in eval_rows}),
         "num_train_rows": len(train_rows),
-        "num_test_rows": len(test_rows),
+        "num_eval_rows": len(eval_rows),
+        "num_test_rows": len(eval_rows),
         "arguments": vars(args),
     }
     with (output_dir / "run_config.json").open("w", encoding="utf-8") as handle:
@@ -2421,10 +2449,14 @@ def main() -> None:
 
     rows = read_manifest_csv(manifest_path)
     manifest_fieldnames = list(rows[0].keys())
-    resolved_test_split = resolve_eval_split(rows, args.test_split)
-    train_rows, test_rows = split_manifest_rows(rows, args.train_split, resolved_test_split)
+    train_rows, eval_rows, resolved_train_splits, resolved_eval_split = resolve_split_assignment(
+        rows,
+        args.train_split,
+        args.test_split,
+        args.train_on_validation,
+    )
     train_rows = maybe_limit_rows_for_dev(train_rows, args.train_split, args.dev, args.dev_max_files)
-    test_rows = maybe_limit_rows_for_dev(test_rows, resolved_test_split, args.dev, args.dev_max_files)
+    eval_rows = maybe_limit_rows_for_dev(eval_rows, resolved_eval_split, args.dev, args.dev_max_files)
 
     print('Getting tokenizer...')
 
@@ -2463,13 +2495,13 @@ def main() -> None:
         valid_token_set=valid_token_set,
         ignored_training_tokens=ignored_training_tokens,
     )
-    test_dataset = DadaGPChunkDataset(
-        rows=test_rows,
+    eval_dataset = DadaGPChunkDataset(
+        rows=eval_rows,
         min_duration_seconds=args.max_audio_seconds,
         target_sample_rate=args.target_sample_rate,
         max_label_length=args.max_label_length,
         seed=args.seed,
-        split_name=resolved_test_split,
+        split_name=resolved_eval_split,
         is_train=False,
         eval_hop_seconds=args.eval_hop_seconds,
         shift_audio=args.shift_audio,
@@ -2478,11 +2510,11 @@ def main() -> None:
         ignored_training_tokens=ignored_training_tokens,
     )
     print(f"Train dataset items: {len(train_dataset)}")
-    print(f"Eval dataset items: {len(test_dataset)}")
+    print(f"Eval dataset items: {len(eval_dataset)}")
 
     if args.analyze:
-        kept_rows = list(train_dataset.rows) + list(test_dataset.rows)
-        kept_songs = list(train_dataset.songs) + list(test_dataset.songs)
+        kept_rows = list(train_dataset.rows) + list(eval_dataset.rows)
+        kept_songs = list(train_dataset.songs) + list(eval_dataset.songs)
         (
             clean_path,
             clean_no_tempo_path,
@@ -2575,7 +2607,7 @@ def main() -> None:
         model=model,
         training_args=training_args,
         train_dataset=train_dataset,
-        eval_dataset=test_dataset,
+        eval_dataset=eval_dataset,
         data_collator=data_collator,
         tokenizer=tokenizer,
         compute_metrics=compute_metrics,
@@ -2588,10 +2620,11 @@ def main() -> None:
         output_dir=output_dir,
         args=args,
         train_rows=train_rows,
-        test_rows=test_rows,
+        eval_rows=eval_rows,
         report_to=report_to,
         wandb_dir=wandb_dir,
-        resolved_test_split=resolved_test_split,
+        resolved_train_splits=resolved_train_splits,
+        resolved_eval_split=resolved_eval_split,
         ignored_training_tokens=ignored_training_tokens,
     )
     trainer.train(resume_from_checkpoint=args.resume_from_checkpoint)
