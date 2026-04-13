@@ -35,6 +35,7 @@ MIN_VALID_FRET = -2
 MAX_VALID_FRET = 24
 MAX_AUDIO_LOAD_ATTEMPTS = 8
 DEFAULT_AUGMENTATION_PROBABILITY = 0.5
+DEFAULT_TRAIN_SAMPLING_MODE = "random"
 PITCH_SHIFT_CANDIDATES = (-3, -2, -1, 1, 2, 3)
 TEMPO_SCALE_FACTORS = (0.9, 0.95, 1.05, 1.1)
 TEMPO_BPM_DELTA_CANDIDATES = tuple(range(-10, 0)) + tuple(range(1, 11))
@@ -51,7 +52,8 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help=(
             "Include the manifest's validation/val split in the training rows and use the test split for evaluation. "
-            "When unset, evaluation defaults to validation/val unless --test_split is passed."
+            "When unset, evaluation defaults to validation/val, falling back to test when no validation split exists, "
+            "unless --test_split is passed."
         ),
     )
     parser.add_argument(
@@ -60,7 +62,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Manifest split label for evaluation rows. If omitted, evaluation defaults to the manifest's "
-            "'validation' split, falling back to 'val'."
+            "'validation' split, falling back to 'val' and then 'test' if no validation split exists."
         ),
     )
     parser.add_argument(
@@ -101,6 +103,22 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=DEFAULT_MAX_AUDIO_SECONDS,
         help="Minimum target chunk duration in seconds before allowing the last event to end.",
+    )
+    parser.add_argument(
+        "--train_sampling_mode",
+        type=str,
+        default=DEFAULT_TRAIN_SAMPLING_MODE,
+        choices=("random", "regular"),
+        help="Training chunk sampling strategy: random preserves current behavior, regular sweeps through songs.",
+    )
+    parser.add_argument(
+        "--train_hop_seconds",
+        type=float,
+        default=None,
+        help=(
+            "Hop size in seconds between regular-training chunk start targets when sweeping across a whole song. "
+            "Defaults to --max_audio_seconds when omitted."
+        ),
     )
     parser.add_argument(
         "--eval_hop_seconds",
@@ -291,10 +309,18 @@ def validate_augmentation_probability(probability: float) -> float:
     return probability
 
 
-def validate_eval_hop_seconds(value: float) -> float:
+def validate_positive_hop_seconds(value: float, argument_name: str) -> float:
     if value <= 0.0:
-        raise ValueError(f"--eval_hop_seconds must be positive, got {value}.")
+        raise ValueError(f"{argument_name} must be positive, got {value}.")
     return value
+
+
+def validate_eval_hop_seconds(value: float) -> float:
+    return validate_positive_hop_seconds(value, "--eval_hop_seconds")
+
+
+def validate_train_hop_seconds(value: float) -> float:
+    return validate_positive_hop_seconds(value, "--train_hop_seconds")
 
 
 def validate_audio_augmentation_selection(augmentation_names: Optional[Sequence[str]]) -> List[str]:
@@ -430,9 +456,9 @@ def resolve_split_assignment(
         raise ValueError(f"No rows found for train split '{train_split}'.")
 
     train_split_labels = [train_split]
-    validation_split = resolve_validation_split(rows)
 
     if train_on_validation:
+        validation_split = resolve_validation_split(rows)
         validation_rows = [row for row in rows if row.get("split") == validation_split]
         if not validation_rows:
             raise ValueError(f"No rows found for validation split '{validation_split}'.")
@@ -440,7 +466,13 @@ def resolve_split_assignment(
         train_split_labels.append(validation_split)
         eval_split = requested_eval_split if requested_eval_split is not None else "test"
     else:
-        eval_split = requested_eval_split if requested_eval_split is not None else validation_split
+        if requested_eval_split is not None:
+            eval_split = requested_eval_split
+        else:
+            try:
+                eval_split = resolve_validation_split(rows)
+            except ValueError:
+                eval_split = "test"
 
     eval_rows = [row for row in rows if row.get("split") == eval_split]
     if not eval_rows:
@@ -1223,6 +1255,20 @@ def build_eval_chunk_schedule(
     return scheduled_note_indices
 
 
+def find_first_note_at_or_after_time(
+    song: NormalizedDadaGPSong, current_note_index: int, target_time: float
+) -> Optional[int]:
+    if current_note_index >= len(song.note_start_indices) - 1:
+        return None
+
+    note_times = [song.body_token_times[index] for index in song.note_start_indices]
+    search_start = current_note_index + 1
+    next_note_index = bisect.bisect_left(note_times, target_time, lo=search_start)
+    if next_note_index >= len(note_times):
+        return None
+    return next_note_index
+
+
 def find_first_note_after_time(song: NormalizedDadaGPSong, current_note_index: int, target_time: float) -> Optional[int]:
     if current_note_index >= len(song.note_start_indices) - 1:
         return None
@@ -1252,6 +1298,35 @@ def build_full_coverage_eval_chunk_schedule(
             break
 
         next_note_index = find_first_note_after_time(song, current_note_index, current_chunk["end_time"])
+        if next_note_index is None or next_note_index <= current_note_index:
+            break
+
+        scheduled_note_indices.append(next_note_index)
+        current_note_index = next_note_index
+
+    return scheduled_note_indices
+
+
+def build_regular_train_chunk_schedule(
+    song: NormalizedDadaGPSong,
+    min_duration_seconds: float,
+    train_hop_seconds: float,
+) -> List[int]:
+    if not song.note_start_indices:
+        return []
+
+    scheduled_note_indices = [0]
+    current_note_index = 0
+
+    while True:
+        current_start_body_index = song.note_start_indices[current_note_index]
+        current_chunk = build_chunk_from_start_body_index(song, min_duration_seconds, current_start_body_index)
+        if current_chunk["end_time"] >= song.total_duration_seconds:
+            break
+
+        current_start_time = song.body_token_times[current_start_body_index]
+        target_time = current_start_time + train_hop_seconds
+        next_note_index = find_first_note_at_or_after_time(song, current_note_index, target_time)
         if next_note_index is None or next_note_index <= current_note_index:
             break
 
@@ -1292,6 +1367,8 @@ class DadaGPChunkDataset:
         split_name: str,
         is_train: bool,
         eval_hop_seconds: float,
+        train_sampling_mode: str = DEFAULT_TRAIN_SAMPLING_MODE,
+        train_hop_seconds: Optional[float] = None,
         eval_schedule_mode: str = "hop",
         shift_audio: bool = False,
         verbose: bool = False,
@@ -1304,6 +1381,8 @@ class DadaGPChunkDataset:
         self.max_label_length = max_label_length
         self.split_name = split_name
         self.is_train = is_train
+        self.train_sampling_mode = train_sampling_mode
+        self.train_hop_seconds = train_hop_seconds if train_hop_seconds is not None else min_duration_seconds
         self.eval_hop_seconds = eval_hop_seconds
         self.eval_schedule_mode = eval_schedule_mode
         self.shift_audio = shift_audio
@@ -1311,6 +1390,7 @@ class DadaGPChunkDataset:
         self.valid_token_set = set(valid_token_set) if valid_token_set is not None else None
         self.ignored_training_tokens = list(ignored_training_tokens or [])
         self.rows, self.songs = self._load_valid_songs(self.rows)
+        self.train_chunk_index = self._build_train_chunk_index()
         self.eval_chunk_index = self._build_eval_chunk_index()
         self.rng = random.Random(seed)
 
@@ -1318,9 +1398,13 @@ class DadaGPChunkDataset:
             raise ValueError(f"No valid songs remained in split '{self.split_name}' after filtering.")
         if self.max_label_length < 2:
             raise ValueError("--max_label_length must be at least 2 so labels can contain content plus EOS.")
+        if self.is_train and self.train_sampling_mode not in {"random", "regular"}:
+            raise ValueError(f"Unsupported train_sampling_mode: {self.train_sampling_mode}")
 
     def __len__(self) -> int:
         if self.is_train:
+            if self.train_sampling_mode == "regular":
+                return len(self.train_chunk_index)
             return len(self.songs)
         return len(self.eval_chunk_index)
 
@@ -1346,12 +1430,17 @@ class DadaGPChunkDataset:
         if attempt == 0:
             return index
         if self.is_train:
+            if self.train_sampling_mode == "regular":
+                return (index + attempt) % len(self.train_chunk_index)
             return self.rng.randrange(len(self.songs))
         return (index + attempt) % len(self.eval_chunk_index)
 
     def _resolve_dataset_entry(self, index: int) -> Tuple[int, NormalizedDadaGPSong, Dict[str, str]]:
         if self.is_train:
-            song_index = index
+            if self.train_sampling_mode == "regular":
+                song_index, _ = self.train_chunk_index[index]
+            else:
+                song_index = index
         else:
             song_index, _ = self.eval_chunk_index[index]
         return song_index, self.songs[song_index], self.rows[song_index]
@@ -1364,7 +1453,12 @@ class DadaGPChunkDataset:
         row: Dict[str, str],
     ) -> Dict[str, Any]:
         if self.is_train:
-            chunk = sample_chunk(song, self.min_duration_seconds, self.rng)
+            if self.train_sampling_mode == "regular":
+                _, note_schedule_index = self.train_chunk_index[index]
+                start_body_index = song.note_start_indices[note_schedule_index]
+                chunk = build_chunk_from_start_body_index(song, self.min_duration_seconds, start_body_index)
+            else:
+                chunk = sample_chunk(song, self.min_duration_seconds, self.rng)
         else:
             _, note_schedule_index = self.eval_chunk_index[index]
             start_body_index = song.note_start_indices[note_schedule_index]
@@ -1399,6 +1493,21 @@ class DadaGPChunkDataset:
             "audio_end_time": audio_end_time,
             "is_train": self.is_train,
         }
+
+    def _build_train_chunk_index(self) -> List[Tuple[int, int]]:
+        if not self.is_train or self.train_sampling_mode != "regular":
+            return []
+
+        index_map: List[Tuple[int, int]] = []
+        for song_index, song in enumerate(self.songs):
+            schedule = build_regular_train_chunk_schedule(
+                song,
+                min_duration_seconds=self.min_duration_seconds,
+                train_hop_seconds=self.train_hop_seconds,
+            )
+            for note_schedule_index in schedule:
+                index_map.append((song_index, note_schedule_index))
+        return index_map
 
     def _build_eval_chunk_index(self) -> List[Tuple[int, int]]:
         if self.is_train:
@@ -2399,6 +2508,8 @@ def save_run_metadata(
         "ignore_token_list_path": args.ignore_token_list_path,
         "num_ignored_training_tokens": len(ignored_training_tokens),
         "max_audio_seconds": args.max_audio_seconds,
+        "train_sampling_mode": args.train_sampling_mode,
+        "train_hop_seconds": args.train_hop_seconds,
         "eval_hop_seconds": args.eval_hop_seconds,
         "target_sample_rate": args.target_sample_rate,
         "shift_audio": args.shift_audio,
@@ -2425,7 +2536,9 @@ def save_run_metadata(
         "eval_dataset_names": sorted({row["dataset_name"] for row in eval_rows}),
         "test_dataset_names": sorted({row["dataset_name"] for row in eval_rows}),
         "num_train_rows": len(train_rows),
+        "num_train_dataset_items": getattr(args, "num_train_dataset_items", None),
         "num_eval_rows": len(eval_rows),
+        "num_eval_dataset_items": getattr(args, "num_eval_dataset_items", None),
         "num_test_rows": len(eval_rows),
         "arguments": vars(args),
     }
@@ -2439,6 +2552,9 @@ def main() -> None:
 
     args = parse_args()
     args.augmentation_probability = validate_augmentation_probability(args.augmentation_probability)
+    if args.train_hop_seconds is None:
+        args.train_hop_seconds = args.max_audio_seconds
+    args.train_hop_seconds = validate_train_hop_seconds(args.train_hop_seconds)
     args.eval_hop_seconds = validate_eval_hop_seconds(args.eval_hop_seconds)
     args.audio_augmentations = validate_audio_augmentation_selection(args.audio_augmentations)
     set_global_seed(args.seed)
@@ -2489,6 +2605,8 @@ def main() -> None:
         seed=args.seed,
         split_name=args.train_split,
         is_train=True,
+        train_sampling_mode=args.train_sampling_mode,
+        train_hop_seconds=args.train_hop_seconds,
         eval_hop_seconds=args.eval_hop_seconds,
         shift_audio=args.shift_audio,
         verbose=args.verbose,
@@ -2503,12 +2621,16 @@ def main() -> None:
         seed=args.seed,
         split_name=resolved_eval_split,
         is_train=False,
+        train_sampling_mode=DEFAULT_TRAIN_SAMPLING_MODE,
+        train_hop_seconds=args.train_hop_seconds,
         eval_hop_seconds=args.eval_hop_seconds,
         shift_audio=args.shift_audio,
         verbose=args.verbose,
         valid_token_set=valid_token_set,
         ignored_training_tokens=ignored_training_tokens,
     )
+    args.num_train_dataset_items = len(train_dataset)
+    args.num_eval_dataset_items = len(eval_dataset)
     print(f"Train dataset items: {len(train_dataset)}")
     print(f"Eval dataset items: {len(eval_dataset)}")
 

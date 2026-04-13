@@ -15,8 +15,10 @@ from train import (
     extract_initial_tempo,
     extract_tempo_change_value,
     extract_valid_token_set,
+    filter_training_only_tokens,
     is_note_token,
     is_tempo_change_token,
+    load_token_list_json,
     maybe_limit_rows_for_dev,
     parse_note_token,
     progress_iterable,
@@ -35,6 +37,7 @@ DEFAULT_PER_DEVICE_EVAL_BATCH_SIZE = 32
 DEFAULT_DATALOADER_NUM_WORKERS = 4
 DEFAULT_NOTE_TIME_TOLERANCE_MS = 50.0
 DEFAULT_NOTE_TICK_TOLERANCE = 96
+DEFAULT_FX_IGNORE_TOKEN_LIST_PATH = Path("/data/home/acw644/Audio2Tab/notebooks/synthtab_token_filter.json")
 STANDARD_GUITAR_STRING_PITCHS = {
     1: 64,
     2: 59,
@@ -166,6 +169,21 @@ def parse_args() -> argparse.Namespace:
         "--verbose",
         action="store_true",
         help="Print warnings for files skipped during dataset preparation.",
+    )
+    parser.add_argument(
+        "--fx_ignore_token_list_path",
+        type=str,
+        default=str(DEFAULT_FX_IGNORE_TOKEN_LIST_PATH),
+        help="JSON file containing exact FX tokens to ignore during FX metric computation.",
+    )
+    parser.add_argument(
+        "--fx_filter_manifest_names",
+        nargs="*",
+        default=None,
+        help=(
+            "Optional manifest selectors that should use FX ignore filtering. "
+            "Matches manifest_id first, then manifest filename, then full manifest path."
+        ),
     )
     return parser.parse_args()
 
@@ -364,6 +382,13 @@ def build_fx_type_token(token: str) -> str:
     return token
 
 
+def filter_fx_text_tokens(text: str, ignored_fx_tokens: Optional[Sequence[str]]) -> str:
+    if not ignored_fx_tokens:
+        return str(text)
+    tokens = [token for token in str(text).split() if token]
+    return " ".join(filter_training_only_tokens(tokens, ignored_fx_tokens))
+
+
 def extract_fx_events_from_text(text: str, allow_malformed: bool) -> List[FxEvent]:
     tokens = [token for token in str(text).split() if token]
     if not tokens:
@@ -411,6 +436,16 @@ def build_fx_identity(event: FxEvent, identity_mode: str) -> str:
         return event.exact_token
     if identity_mode == "type":
         return event.type_token
+    if identity_mode == "bend":
+        return "nfx:bend" if event.exact_token.startswith("nfx:bend:") else ""
+    if identity_mode == "slide":
+        return "nfx:slide" if event.exact_token.startswith("nfx:slide:") else ""
+    if identity_mode == "hammer":
+        return "nfx:hammer" if event.exact_token == "nfx:hammer" else ""
+    if identity_mode == "palm_mute":
+        return "nfx:palm_mute" if event.exact_token == "nfx:palm_mute" else ""
+    if identity_mode == "dead":
+        return "nfx:dead" if event.exact_token == "nfx:dead" else ""
     raise ValueError(f"Unsupported FX identity mode: {identity_mode}")
 
 
@@ -526,9 +561,12 @@ def greedy_match_fx_events(
     candidate_pairs: List[Tuple[float, int, int]] = []
     for reference_index, reference_event in enumerate(reference_events):
         reference_identity = build_fx_identity(reference_event, identity_mode)
+        if not reference_identity:
+            continue
         reference_onset = build_fx_onset_value(reference_event, onset_mode)
         for prediction_index, prediction_event in enumerate(prediction_events):
-            if build_fx_identity(prediction_event, identity_mode) != reference_identity:
+            prediction_identity = build_fx_identity(prediction_event, identity_mode)
+            if not prediction_identity or prediction_identity != reference_identity:
                 continue
             prediction_onset = build_fx_onset_value(prediction_event, onset_mode)
             onset_diff = abs(reference_onset - prediction_onset)
@@ -545,9 +583,11 @@ def greedy_match_fx_events(
         matched_reference_indices.add(reference_index)
         matched_prediction_indices.add(prediction_index)
 
+    relevant_reference_count = sum(1 for event in reference_events if build_fx_identity(event, identity_mode))
+    relevant_prediction_count = sum(1 for event in prediction_events if build_fx_identity(event, identity_mode))
     true_positives = len(matched_reference_indices)
-    false_positives = len(prediction_events) - true_positives
-    false_negatives = len(reference_events) - true_positives
+    false_positives = relevant_prediction_count - true_positives
+    false_negatives = relevant_reference_count - true_positives
     return true_positives, false_positives, false_negatives
 
 
@@ -556,25 +596,41 @@ def compute_fx_detection_metrics(
     predictions: Sequence[str],
     note_time_tolerance_ms: float,
     note_tick_tolerance: int,
+    ignored_fx_tokens: Optional[Sequence[str]] = None,
 ) -> Dict[str, float]:
+    effect_metric_configs = (
+        ("bend", "bend"),
+        ("hammer", "hammer"),
+        ("slide", "slide"),
+        ("palm_mute", "palm_mute"),
+        ("dead", "dead"),
+    )
     counts_by_metric: Dict[str, Dict[str, int]] = {
         "time_fx_exact": {"tp": 0, "fp": 0, "fn": 0},
         "time_fx_type": {"tp": 0, "fp": 0, "fn": 0},
         "tick_fx_exact": {"tp": 0, "fp": 0, "fn": 0},
         "tick_fx_type": {"tp": 0, "fp": 0, "fn": 0},
     }
+    for onset_prefix in ("time", "tick"):
+        for metric_suffix, _ in effect_metric_configs:
+            counts_by_metric[f"{onset_prefix}_fx_{metric_suffix}"] = {"tp": 0, "fp": 0, "fn": 0}
     time_tolerance_seconds = float(note_time_tolerance_ms) / 1000.0
 
     for reference_text, prediction_text in zip(references, predictions):
-        reference_events = extract_fx_events_from_text(reference_text, allow_malformed=False)
-        prediction_events = extract_fx_events_from_text(prediction_text, allow_malformed=True)
+        filtered_reference_text = filter_fx_text_tokens(reference_text, ignored_fx_tokens)
+        filtered_prediction_text = filter_fx_text_tokens(prediction_text, ignored_fx_tokens)
+        reference_events = extract_fx_events_from_text(filtered_reference_text, allow_malformed=False)
+        prediction_events = extract_fx_events_from_text(filtered_prediction_text, allow_malformed=True)
 
-        metric_configs = (
+        metric_configs = [
             ("time_fx_exact", "time", "exact", time_tolerance_seconds),
             ("time_fx_type", "time", "type", time_tolerance_seconds),
             ("tick_fx_exact", "tick", "exact", float(note_tick_tolerance)),
             ("tick_fx_type", "tick", "type", float(note_tick_tolerance)),
-        )
+        ]
+        for metric_suffix, identity_mode in effect_metric_configs:
+            metric_configs.append((f"time_fx_{metric_suffix}", "time", identity_mode, time_tolerance_seconds))
+            metric_configs.append((f"tick_fx_{metric_suffix}", "tick", identity_mode, float(note_tick_tolerance)))
         for metric_prefix, onset_mode, identity_mode, tolerance in metric_configs:
             tp, fp, fn = greedy_match_fx_events(
                 reference_events=reference_events,
@@ -598,6 +654,36 @@ def compute_fx_detection_metrics(
         metrics[f"{metric_prefix}_recall"] = recall
         metrics[f"{metric_prefix}_f1"] = f1
     return metrics
+
+
+def load_ignored_fx_tokens(ignore_token_list_path: Optional[Path]) -> List[str]:
+    if ignore_token_list_path is None:
+        return []
+
+    ignored_tokens: List[str] = []
+    seen = set()
+    for token in load_token_list_json(ignore_token_list_path):
+        if token not in seen:
+            seen.add(token)
+            ignored_tokens.append(token)
+    return ignored_tokens
+
+
+def manifest_matches_fx_filter(manifest_resource: Dict[str, Any], selectors: Sequence[str]) -> bool:
+    if not selectors:
+        return False
+
+    manifest_path = manifest_resource["manifest_path"]
+    manifest_id = manifest_resource["manifest_id"]
+    selector_lookup = {selector for selector in selectors if selector}
+
+    if manifest_id and manifest_id in selector_lookup:
+        return True
+    if manifest_path.name in selector_lookup:
+        return True
+    if str(manifest_path) in selector_lookup:
+        return True
+    return False
 
 
 def extract_chunk_tempo_bpm(text: str, allow_missing: bool) -> Optional[float]:
@@ -728,6 +814,7 @@ def evaluate_checkpoint_on_dataset(
     dataloader_num_workers: int,
     note_time_tolerance_ms: float,
     note_tick_tolerance: int,
+    ignored_fx_tokens: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     inference_imports, tokenizer, feature_extractor, model, device = load_eval_model_bundle(
         checkpoint_path=checkpoint_path,
@@ -780,6 +867,7 @@ def evaluate_checkpoint_on_dataset(
             predictions=decoded_predictions,
             note_time_tolerance_ms=note_time_tolerance_ms,
             note_tick_tolerance=note_tick_tolerance,
+            ignored_fx_tokens=ignored_fx_tokens,
         )
     )
     metrics.update(
@@ -864,6 +952,11 @@ def main() -> None:
         tokenizer_dirs=tokenizer_dirs,
         feature_extractor_dirs=feature_extractor_dirs,
     )
+    fx_filter_manifest_names = list(args.fx_filter_manifest_names or [])
+    fx_ignore_token_list_path = (
+        Path(args.fx_ignore_token_list_path).expanduser().resolve() if args.fx_ignore_token_list_path else None
+    )
+    ignored_fx_tokens = load_ignored_fx_tokens(fx_ignore_token_list_path) if fx_filter_manifest_names else []
 
     output_csv = Path(args.output_csv).expanduser().resolve()
     aggregate_rows: List[Dict[str, Any]] = []
@@ -872,6 +965,7 @@ def main() -> None:
         tokenizer = inference_imports["PreTrainedTokenizerFast"].from_pretrained(str(checkpoint_resource["tokenizer_dir"]))
         for manifest_resource in manifest_resources:
             manifest_path = manifest_resource["manifest_path"]
+            manifest_uses_fx_filter = manifest_matches_fx_filter(manifest_resource, fx_filter_manifest_names)
             print(
                 f"Evaluating checkpoint '{checkpoint_resource['checkpoint_path']}' "
                 f"on manifest '{manifest_path}' split '{args.test_split}'"
@@ -901,6 +995,7 @@ def main() -> None:
                 dataloader_num_workers=args.dataloader_num_workers,
                 note_time_tolerance_ms=args.note_time_tolerance_ms,
                 note_tick_tolerance=args.note_tick_tolerance,
+                ignored_fx_tokens=ignored_fx_tokens if manifest_uses_fx_filter else None,
             )
             aggregate_rows.append(
                 build_result_row(
