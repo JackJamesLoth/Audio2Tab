@@ -8,6 +8,7 @@ import math
 import os
 import random
 import re
+import shutil
 import tempfile
 import warnings
 import wave
@@ -46,6 +47,14 @@ MAX_AUGMENTED_TEMPO = 220
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train Whisper on DadaGP transcriptions from a CSV manifest.")
     parser.add_argument("--manifest_csv", type=str, required=True, help="CSV containing tab/audio pairs.")
+    parser.add_argument(
+        "--fold_cross_validation",
+        action="store_true",
+        help=(
+            "Run sequential fold cross validation using the manifest's integer 'fold' column. "
+            "When enabled, the existing split column is ignored."
+        ),
+    )
     parser.add_argument("--train_split", type=str, default="train", help="Manifest split label for training rows.")
     parser.add_argument(
         "--train_on_validation",
@@ -479,6 +488,55 @@ def resolve_split_assignment(
         raise ValueError(f"No rows found for evaluation split '{eval_split}'.")
 
     return train_rows, eval_rows, train_split_labels, eval_split
+
+
+def resolve_fold_labels(rows: Sequence[Dict[str, str]]) -> List[int]:
+    if not rows:
+        raise ValueError("Cannot resolve folds from an empty manifest.")
+    if "fold" not in rows[0]:
+        raise ValueError("Fold cross validation requires the manifest to contain a 'fold' column.")
+
+    fold_labels = set()
+    for row in rows:
+        raw_value = str(row.get("fold", "")).strip()
+        if not raw_value:
+            raise ValueError("Fold cross validation requires every manifest row to have a non-empty 'fold' value.")
+        try:
+            fold_labels.add(int(raw_value))
+        except ValueError as exc:
+            raise ValueError(f"Manifest fold value must be an integer, got '{raw_value}'.") from exc
+
+    sorted_labels = sorted(fold_labels)
+    if len(sorted_labels) < 2:
+        raise ValueError(
+            f"Fold cross validation requires at least 2 unique folds, found {len(sorted_labels)}."
+        )
+    return sorted_labels
+
+
+def resolve_fold_cross_validation_assignment(
+    rows: Sequence[Dict[str, str]],
+    fold_labels: Sequence[int],
+    left_out_fold: int,
+) -> Tuple[List[Dict[str, str]], List[Dict[str, str]], List[int], int]:
+    if left_out_fold not in fold_labels:
+        raise ValueError(f"Requested left-out fold '{left_out_fold}' is not present in the manifest.")
+
+    fold_index = fold_labels.index(left_out_fold)
+    eval_fold = fold_labels[(fold_index - 1) % len(fold_labels)]
+    train_folds = [fold for fold in fold_labels if fold not in {left_out_fold, eval_fold}]
+
+    train_rows = [row for row in rows if int(str(row["fold"]).strip()) in set(train_folds)]
+    eval_rows = [row for row in rows if int(str(row["fold"]).strip()) == eval_fold]
+
+    if not train_rows:
+        raise ValueError(
+            f"No rows found for fold-CV training folds {train_folds} when left-out fold is {left_out_fold}."
+        )
+    if not eval_rows:
+        raise ValueError(f"No rows found for fold-CV eval fold '{eval_fold}'.")
+
+    return train_rows, eval_rows, train_folds, eval_fold
 
 
 def maybe_limit_rows_for_dev(
@@ -2269,6 +2327,20 @@ def configure_wandb_environment(args: argparse.Namespace, report_to: Sequence[st
     return wandb_dir
 
 
+def clear_wandb_environment() -> None:
+    for env_name in (
+        "WANDB_PROJECT",
+        "WANDB_ENTITY",
+        "WANDB_NAME",
+        "WANDB_RUN_GROUP",
+        "WANDB_JOB_TYPE",
+        "WANDB_TAGS",
+        "WANDB_MODE",
+        "WANDB_DIR",
+    ):
+        os.environ.pop(env_name, None)
+
+
 @dataclass
 class WhisperDataCollator:
     processor_feature_extractor: Any
@@ -2492,9 +2564,11 @@ def save_run_metadata(
     resolved_train_splits: Sequence[str],
     resolved_eval_split: str,
     ignored_training_tokens: Sequence[str],
+    extra_metadata: Optional[Dict[str, Any]] = None,
 ) -> None:
     metadata = {
         "manifest_csv": args.manifest_csv,
+        "fold_cross_validation": args.fold_cross_validation,
         "train_split": args.train_split,
         "resolved_train_splits": list(resolved_train_splits),
         "train_on_validation": args.train_on_validation,
@@ -2542,43 +2616,57 @@ def save_run_metadata(
         "num_test_rows": len(eval_rows),
         "arguments": vars(args),
     }
+    if extra_metadata:
+        metadata.update(extra_metadata)
     with (output_dir / "run_config.json").open("w", encoding="utf-8") as handle:
         json.dump(metadata, handle, indent=2, sort_keys=True)
 
 
-def main() -> None:
+def clone_args_namespace(args: argparse.Namespace) -> argparse.Namespace:
+    return argparse.Namespace(**vars(args))
 
-    print('Getting args...')
 
-    args = parse_args()
-    args.augmentation_probability = validate_augmentation_probability(args.augmentation_probability)
-    if args.train_hop_seconds is None:
-        args.train_hop_seconds = args.max_audio_seconds
-    args.train_hop_seconds = validate_train_hop_seconds(args.train_hop_seconds)
-    args.eval_hop_seconds = validate_eval_hop_seconds(args.eval_hop_seconds)
-    args.audio_augmentations = validate_audio_augmentation_selection(args.audio_augmentations)
-    set_global_seed(args.seed)
+def export_best_validation_checkpoint(trainer: Any, destination_dir: Path, overwrite: bool) -> None:
+    best_checkpoint = getattr(getattr(trainer, "state", None), "best_model_checkpoint", None)
+    if not best_checkpoint:
+        raise RuntimeError("Fold cross validation expected a best validation checkpoint, but none was recorded.")
 
-    manifest_path = Path(args.manifest_csv).expanduser().resolve()
-    output_dir = Path(args.output_dir).expanduser().resolve()
-    ensure_directory(output_dir, overwrite=args.overwrite_output_dir)
+    best_checkpoint_path = Path(best_checkpoint).expanduser().resolve()
+    if not best_checkpoint_path.exists() or not best_checkpoint_path.is_dir():
+        raise FileNotFoundError(f"Best validation checkpoint directory does not exist: '{best_checkpoint_path}'")
 
-    rows = read_manifest_csv(manifest_path)
-    manifest_fieldnames = list(rows[0].keys())
-    train_rows, eval_rows, resolved_train_splits, resolved_eval_split = resolve_split_assignment(
-        rows,
-        args.train_split,
-        args.test_split,
-        args.train_on_validation,
-    )
-    train_rows = maybe_limit_rows_for_dev(train_rows, args.train_split, args.dev, args.dev_max_files)
-    eval_rows = maybe_limit_rows_for_dev(eval_rows, resolved_eval_split, args.dev, args.dev_max_files)
+    if destination_dir.exists():
+        if not overwrite:
+            raise FileExistsError(
+                f"Best-validation export directory '{destination_dir}' already exists. "
+                "Use --overwrite_output_dir to replace it."
+            )
+        shutil.rmtree(destination_dir)
 
-    print('Getting tokenizer...')
+    shutil.copytree(best_checkpoint_path, destination_dir)
+
+
+def execute_training_run(
+    args: argparse.Namespace,
+    manifest_path: Path,
+    output_dir: Path,
+    manifest_fieldnames: Sequence[str],
+    train_rows: Sequence[Dict[str, str]],
+    eval_rows: Sequence[Dict[str, str]],
+    resolved_train_splits: Sequence[Any],
+    resolved_eval_split: Any,
+    fold_metadata: Optional[Dict[str, Any]] = None,
+    export_bestvalloss: bool = False,
+) -> None:
+    train_rows = maybe_limit_rows_for_dev(train_rows, str(resolved_train_splits), args.dev, args.dev_max_files)
+    eval_rows = maybe_limit_rows_for_dev(eval_rows, str(resolved_eval_split), args.dev, args.dev_max_files)
+
+    print("Getting tokenizer...")
 
     imports = lazy_import_training_modules()
     report_to = resolve_report_to_targets(args)
     ensure_wandb_available(args, report_to)
+    clear_wandb_environment()
     wandb_dir = configure_wandb_environment(args, report_to, output_dir)
     tokenizer_root = (
         Path(args.tokenizer_dir).expanduser().resolve() if args.tokenizer_dir else output_dir / "tokenizer"
@@ -2596,14 +2684,14 @@ def main() -> None:
     )
     build_audio_augmentation_pipeline(args.audio_augmentations)
 
-    print('Getting datasets...')
+    print("Getting datasets...")
     train_dataset = DadaGPChunkDataset(
         rows=train_rows,
         min_duration_seconds=args.max_audio_seconds,
         target_sample_rate=args.target_sample_rate,
         max_label_length=args.max_label_length,
         seed=args.seed,
-        split_name=args.train_split,
+        split_name=str(resolved_train_splits),
         is_train=True,
         train_sampling_mode=args.train_sampling_mode,
         train_hop_seconds=args.train_hop_seconds,
@@ -2619,7 +2707,7 @@ def main() -> None:
         target_sample_rate=args.target_sample_rate,
         max_label_length=args.max_label_length,
         seed=args.seed,
-        split_name=resolved_eval_split,
+        split_name=str(resolved_eval_split),
         is_train=False,
         train_sampling_mode=DEFAULT_TRAIN_SAMPLING_MODE,
         train_hop_seconds=args.train_hop_seconds,
@@ -2666,7 +2754,7 @@ def main() -> None:
         )
         return
 
-    print('Getting feature extractor...')
+    print("Getting feature extractor...")
     feature_extractor = imports["WhisperFeatureExtractor"](
         feature_size=80,
         sampling_rate=args.target_sample_rate,
@@ -2678,7 +2766,7 @@ def main() -> None:
     )
     feature_extractor.save_pretrained(str(output_dir / "feature_extractor"))
 
-    print('Getting model...')
+    print("Getting model...")
     model = imports["WhisperForConditionalGeneration"].from_pretrained(args.model_name_or_path)
     model.resize_token_embeddings(len(tokenizer))
     configure_custom_tokenizer_generation(model, tokenizer, args.generation_max_length)
@@ -2687,7 +2775,7 @@ def main() -> None:
     if args.gradient_checkpointing:
         model.gradient_checkpointing_enable()
 
-    print('Getting trainer...')
+    print("Getting trainer...")
     training_args = build_seq2seq_training_arguments(
         seq2seq_training_arguments_cls=imports["Seq2SeqTrainingArguments"],
         args=args,
@@ -2695,7 +2783,7 @@ def main() -> None:
         report_to=report_to,
     )
 
-    print('Getting data collator...')
+    print("Getting data collator...")
     data_collator = WhisperDataCollator(
         processor_feature_extractor=feature_extractor,
         tokenizer=tokenizer,
@@ -2723,7 +2811,7 @@ def main() -> None:
             "wer": compute_word_error_rate(decoded_labels, decoded_predictions),
         }
 
-    print('Gettig trainer...')
+    print("Gettig trainer...")
     trainer = build_seq2seq_trainer(
         seq2seq_trainer_cls=imports["Seq2SeqTrainer"],
         model=model,
@@ -2736,8 +2824,8 @@ def main() -> None:
     )
     if hasattr(trainer, "add_callback"):
         trainer.add_callback(build_loss_progress_callback(imports["TrainerCallback"]))
-    
-    print('Starting training!')
+
+    print("Starting training!")
     save_run_metadata(
         output_dir=output_dir,
         args=args,
@@ -2748,11 +2836,139 @@ def main() -> None:
         resolved_train_splits=resolved_train_splits,
         resolved_eval_split=resolved_eval_split,
         ignored_training_tokens=ignored_training_tokens,
+        extra_metadata=fold_metadata,
     )
     trainer.train(resume_from_checkpoint=args.resume_from_checkpoint)
     trainer.save_model(str(output_dir))
     tokenizer.save_pretrained(str(output_dir / "tokenizer"))
     feature_extractor.save_pretrained(str(output_dir / "feature_extractor"))
+
+    if export_bestvalloss:
+        export_best_validation_checkpoint(
+            trainer=trainer,
+            destination_dir=output_dir / "bestvalloss",
+            overwrite=args.overwrite_output_dir,
+        )
+
+
+def run_standard_training(
+    args: argparse.Namespace,
+    manifest_path: Path,
+    output_dir: Path,
+    rows: Sequence[Dict[str, str]],
+    manifest_fieldnames: Sequence[str],
+) -> None:
+    train_rows, eval_rows, resolved_train_splits, resolved_eval_split = resolve_split_assignment(
+        rows,
+        args.train_split,
+        args.test_split,
+        args.train_on_validation,
+    )
+    execute_training_run(
+        args=args,
+        manifest_path=manifest_path,
+        output_dir=output_dir,
+        manifest_fieldnames=manifest_fieldnames,
+        train_rows=train_rows,
+        eval_rows=eval_rows,
+        resolved_train_splits=resolved_train_splits,
+        resolved_eval_split=resolved_eval_split,
+        fold_metadata={"fold_cross_validation": False},
+        export_bestvalloss=False,
+    )
+
+
+def run_fold_cross_validation(
+    args: argparse.Namespace,
+    manifest_path: Path,
+    output_dir: Path,
+    rows: Sequence[Dict[str, str]],
+    manifest_fieldnames: Sequence[str],
+) -> None:
+    if args.resume_from_checkpoint is not None:
+        raise ValueError("--resume_from_checkpoint is not supported together with --fold_cross_validation.")
+    if args.analyze:
+        raise ValueError("--analyze is not supported together with --fold_cross_validation.")
+    if args.check_alignment:
+        raise ValueError("--check_alignment is not supported together with --fold_cross_validation.")
+
+    fold_labels = resolve_fold_labels(rows)
+    ensure_directory(output_dir, overwrite=args.overwrite_output_dir)
+
+    for left_out_fold in fold_labels:
+        run_args = clone_args_namespace(args)
+        fold_output_dir = output_dir / f"fold_{left_out_fold}"
+        ensure_directory(fold_output_dir, overwrite=run_args.overwrite_output_dir)
+
+        if run_args.wandb_run_name:
+            run_args.wandb_run_name = f"{run_args.wandb_run_name}_fold_{left_out_fold}"
+
+        print(
+            f"Starting fold-CV run for fold {left_out_fold} "
+            f"(eval fold {fold_labels[(fold_labels.index(left_out_fold) - 1) % len(fold_labels)]})..."
+        )
+        train_rows, eval_rows, train_folds, eval_fold = resolve_fold_cross_validation_assignment(
+            rows=rows,
+            fold_labels=fold_labels,
+            left_out_fold=left_out_fold,
+        )
+        execute_training_run(
+            args=run_args,
+            manifest_path=manifest_path,
+            output_dir=fold_output_dir,
+            manifest_fieldnames=manifest_fieldnames,
+            train_rows=train_rows,
+            eval_rows=eval_rows,
+            resolved_train_splits=train_folds,
+            resolved_eval_split=eval_fold,
+            fold_metadata={
+                "fold_cross_validation": True,
+                "fold_labels": list(fold_labels),
+                "num_folds": len(fold_labels),
+                "current_fold": left_out_fold,
+                "left_out_fold": left_out_fold,
+                "eval_fold": eval_fold,
+                "train_folds": list(train_folds),
+            },
+            export_bestvalloss=True,
+        )
+
+
+def main() -> None:
+
+    print('Getting args...')
+
+    args = parse_args()
+    args.augmentation_probability = validate_augmentation_probability(args.augmentation_probability)
+    if args.train_hop_seconds is None:
+        args.train_hop_seconds = args.max_audio_seconds
+    args.train_hop_seconds = validate_train_hop_seconds(args.train_hop_seconds)
+    args.eval_hop_seconds = validate_eval_hop_seconds(args.eval_hop_seconds)
+    args.audio_augmentations = validate_audio_augmentation_selection(args.audio_augmentations)
+    set_global_seed(args.seed)
+
+    manifest_path = Path(args.manifest_csv).expanduser().resolve()
+    output_dir = Path(args.output_dir).expanduser().resolve()
+
+    rows = read_manifest_csv(manifest_path)
+    manifest_fieldnames = list(rows[0].keys())
+    if args.fold_cross_validation:
+        run_fold_cross_validation(
+            args=args,
+            manifest_path=manifest_path,
+            output_dir=output_dir,
+            rows=rows,
+            manifest_fieldnames=manifest_fieldnames,
+        )
+    else:
+        ensure_directory(output_dir, overwrite=args.overwrite_output_dir)
+        run_standard_training(
+            args=args,
+            manifest_path=manifest_path,
+            output_dir=output_dir,
+            rows=rows,
+            manifest_fieldnames=manifest_fieldnames,
+        )
 
 
 if __name__ == "__main__":
