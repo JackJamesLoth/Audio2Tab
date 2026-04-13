@@ -2,6 +2,7 @@ import argparse
 import csv
 import hashlib
 import json
+import random
 import sys
 import wave
 from collections import Counter, defaultdict
@@ -524,6 +525,21 @@ def rebuild_fold_states(
     return folds
 
 
+def permute_fold_labels(assignments: Dict[str, int], k: int, seed: int) -> Dict[str, int]:
+    original_labels = list(range(k))
+    permuted_labels = list(original_labels)
+    rng = random.Random(seed)
+    rng.shuffle(permuted_labels)
+    label_mapping = {
+        original_label: permuted_label
+        for original_label, permuted_label in zip(original_labels, permuted_labels)
+    }
+    return {
+        song_id: label_mapping[fold_id]
+        for song_id, fold_id in assignments.items()
+    }
+
+
 def refine_assignments(assignments: Dict[str, int], songs: Sequence[SongStats], k: int) -> Dict[str, int]:
     current_assignments = dict(assignments)
     current_folds = rebuild_fold_states(current_assignments, songs, k)
@@ -650,6 +666,7 @@ def main() -> int:
 
     assignments = assign_songs_to_folds(songs=songs, k=args.k, seed=args.seed)
     assignments = refine_assignments(assignments=assignments, songs=songs, k=args.k)
+    assignments = permute_fold_labels(assignments=assignments, k=args.k, seed=args.seed)
     folds = rebuild_fold_states(assignments, songs, args.k)
 
     row_fold_assignments = [0] * len(rows)
