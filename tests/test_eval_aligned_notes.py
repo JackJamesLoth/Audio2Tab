@@ -7,6 +7,7 @@ SRC_DIR = ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+import eval as eval_module
 from eval import compute_aligned_note_detection_metrics, compute_note_detection_metrics
 
 
@@ -182,6 +183,30 @@ def test_aligned_empty_sequence_edge_cases_are_stable():
     assert empty_prediction["aligned_string_fret_rhythm"] == 0.0
     assert empty_prediction["aligned_pitch_duration_f1"] == 0.0
     assert empty_prediction["aligned_string_fret_duration_f1"] == 0.0
+
+
+def test_aligned_metrics_fallback_to_trivial_alignment_when_matcher_fails():
+    class FailingMatcher:
+        def __call__(self, score_note_array, performance_note_array):
+            raise IndexError("synthetic parangonar failure")
+
+    original_getter = eval_module.get_dual_dtw_note_matcher
+    eval_module.get_dual_dtw_note_matcher = lambda: FailingMatcher()
+    try:
+        metrics = compute_aligned_note_detection_metrics(
+            references=["tempo:120 note:s1:f3 wait:480 note:s2:f5 end"],
+            predictions=["tempo:120 note:s1:f3 wait:240 note:s2:f5 end"],
+            aligned_note_duration_tick_tolerance=96,
+        )
+    finally:
+        eval_module.get_dual_dtw_note_matcher = original_getter
+
+    assert metrics["aligned_pitch_f1"] == 1.0
+    assert metrics["aligned_string_fret_f1"] == 1.0
+    assert metrics["aligned_pitch_rhythm"] == 0.75
+    assert metrics["aligned_string_fret_rhythm"] == 0.75
+    assert metrics["aligned_pitch_duration_f1"] == 0.5
+    assert metrics["aligned_string_fret_duration_f1"] == 0.5
 
 
 def test_existing_greedy_metrics_remain_unchanged():

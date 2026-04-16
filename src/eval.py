@@ -760,7 +760,7 @@ def compute_aligned_note_detection_metrics(
 
     matcher = get_dual_dtw_note_matcher()
 
-    for reference_text, prediction_text in zip(references, predictions):
+    for example_index, (reference_text, prediction_text) in enumerate(zip(references, predictions)):
         reference_events = extract_note_events_from_text(reference_text, allow_malformed=False)
         prediction_events = extract_note_events_from_text(prediction_text, allow_malformed=True)
 
@@ -780,7 +780,15 @@ def compute_aligned_note_detection_metrics(
         if min(len(reference_events), len(prediction_events)) <= 1:
             alignment = build_trivial_alignment(score_note_array, performance_note_array)
         else:
-            alignment = matcher(score_note_array, performance_note_array)
+            try:
+                alignment = matcher(score_note_array, performance_note_array)
+            except Exception as exc:
+                print(
+                    "Warning: falling back to trivial alignment for example "
+                    f"{example_index} (ref_notes={len(reference_events)}, pred_notes={len(prediction_events)}) "
+                    f"because {type(exc).__name__}: {exc}"
+                )
+                alignment = build_trivial_alignment(score_note_array, performance_note_array)
 
         reference_id_to_event = {f"ref_{index}": event for index, event in enumerate(reference_events)}
         prediction_id_to_event = {f"pred_{index}": event for index, event in enumerate(prediction_events)}
