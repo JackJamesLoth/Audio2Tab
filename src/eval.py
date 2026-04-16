@@ -166,6 +166,11 @@ def parse_args() -> argparse.Namespace:
         help="Maximum duration difference in cumulative wait ticks for duration-aware aligned note matching.",
     )
     parser.add_argument(
+        "--skip_failed_aligned_examples",
+        action="store_true",
+        help="Skip aligned-metric evaluation for chunks where DualDTWNoteMatcher raises instead of falling back.",
+    )
+    parser.add_argument(
         "--dev",
         action="store_true",
         help="Limit each evaluated test split to a small subset for faster iteration.",
@@ -576,6 +581,7 @@ def compute_precision_recall_f1(true_positives: int, false_positives: int, false
 
 def build_aligned_note_metric_template() -> Dict[str, float]:
     metrics = {
+        "aligned_examples_skipped": 0.0,
         "aligned_pitch_precision": 0.0,
         "aligned_pitch_recall": 0.0,
         "aligned_pitch_f1": 0.0,
@@ -836,6 +842,7 @@ def compute_aligned_note_detection_metrics(
     references: Sequence[str],
     predictions: Sequence[str],
     aligned_note_duration_tick_tolerance: int,
+    skip_failed_aligned_examples: bool = False,
 ) -> Dict[str, float]:
     counts_by_metric: Dict[str, Dict[str, int]] = {
         "aligned_pitch": {"tp": 0, "fp": 0, "fn": 0},
@@ -877,6 +884,7 @@ def compute_aligned_note_detection_metrics(
     aligned_note_metric_prefixes = tuple(
         metric_prefix for metric_prefix in counts_by_metric if metric_prefix not in aligned_nfx_metric_prefixes
     )
+    skipped_examples = 0
 
     for example_index, (reference_text, prediction_text) in enumerate(zip(references, predictions)):
         reference_events = extract_note_events_from_text(reference_text, allow_malformed=False)
@@ -909,6 +917,14 @@ def compute_aligned_note_detection_metrics(
             try:
                 alignment = matcher(score_note_array, performance_note_array)
             except Exception as exc:
+                if skip_failed_aligned_examples:
+                    skipped_examples += 1
+                    print(
+                        "Warning: skipping aligned metrics for example "
+                        f"{example_index} (ref_notes={len(reference_events)}, pred_notes={len(prediction_events)}) "
+                        f"because {type(exc).__name__}: {exc}"
+                    )
+                    continue
                 print(
                     "Warning: falling back to trivial alignment for example "
                     f"{example_index} (ref_notes={len(reference_events)}, pred_notes={len(prediction_events)}) "
@@ -967,6 +983,7 @@ def compute_aligned_note_detection_metrics(
             counts_by_metric[metric_prefix]["fn"] += fn
 
     metrics = build_aligned_note_metric_template()
+    metrics["aligned_examples_skipped"] = float(skipped_examples)
     for metric_prefix, counts in counts_by_metric.items():
         precision, recall, f1 = compute_precision_recall_f1(
             true_positives=counts["tp"],
@@ -1294,6 +1311,7 @@ def evaluate_checkpoint_on_dataset(
     note_time_tolerance_ms: float,
     note_tick_tolerance: int,
     aligned_note_duration_tick_tolerance: int,
+    skip_failed_aligned_examples: bool,
     ignored_fx_tokens: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     inference_imports, tokenizer, feature_extractor, model, device = load_eval_model_bundle(
@@ -1346,6 +1364,7 @@ def evaluate_checkpoint_on_dataset(
             references=decoded_references,
             predictions=decoded_predictions,
             aligned_note_duration_tick_tolerance=aligned_note_duration_tick_tolerance,
+            skip_failed_aligned_examples=skip_failed_aligned_examples,
         )
     )
     metrics.update(
@@ -1483,6 +1502,7 @@ def main() -> None:
                 note_time_tolerance_ms=args.note_time_tolerance_ms,
                 note_tick_tolerance=args.note_tick_tolerance,
                 aligned_note_duration_tick_tolerance=args.aligned_note_duration_tick_tolerance,
+                skip_failed_aligned_examples=args.skip_failed_aligned_examples,
                 ignored_fx_tokens=ignored_fx_tokens if manifest_uses_fx_filter else None,
             )
             aggregate_rows.append(

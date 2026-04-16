@@ -28,6 +28,7 @@ def test_aligned_metrics_perfect_match_is_one():
     assert metrics["aligned_nfx_type_f1"] == 1.0
     assert metrics["aligned_nfx_slide_f1"] == 1.0
     assert metrics["aligned_nfx_hammer_f1"] == 1.0
+    assert metrics["aligned_examples_skipped"] == 0.0
 
 
 def test_aligned_metrics_extra_prediction_reduces_precision_only():
@@ -166,6 +167,7 @@ def test_aligned_malformed_prediction_returns_zero_matches():
     assert metrics["aligned_string_fret_duration_f1"] == 0.0
     assert metrics["aligned_nfx_exact_f1"] == 0.0
     assert metrics["aligned_nfx_dead_f1"] == 0.0
+    assert metrics["aligned_examples_skipped"] == 0.0
 
 
 def test_aligned_empty_sequence_edge_cases_are_stable():
@@ -187,6 +189,7 @@ def test_aligned_empty_sequence_edge_cases_are_stable():
     assert empty_empty["aligned_pitch_duration_f1"] == 0.0
     assert empty_empty["aligned_string_fret_duration_f1"] == 0.0
     assert empty_empty["aligned_nfx_exact_f1"] == 0.0
+    assert empty_empty["aligned_examples_skipped"] == 0.0
     assert empty_prediction["aligned_pitch_f1"] == 0.0
     assert empty_prediction["aligned_string_fret_f1"] == 0.0
     assert empty_prediction["aligned_pitch_rhythm"] == 0.0
@@ -194,6 +197,7 @@ def test_aligned_empty_sequence_edge_cases_are_stable():
     assert empty_prediction["aligned_pitch_duration_f1"] == 0.0
     assert empty_prediction["aligned_string_fret_duration_f1"] == 0.0
     assert empty_prediction["aligned_nfx_exact_f1"] == 0.0
+    assert empty_prediction["aligned_examples_skipped"] == 0.0
 
 
 def test_aligned_metrics_fallback_to_trivial_alignment_when_matcher_fails():
@@ -218,6 +222,77 @@ def test_aligned_metrics_fallback_to_trivial_alignment_when_matcher_fails():
     assert metrics["aligned_string_fret_rhythm"] == 0.75
     assert metrics["aligned_pitch_duration_f1"] == 0.5
     assert metrics["aligned_string_fret_duration_f1"] == 0.5
+    assert metrics["aligned_examples_skipped"] == 0.0
+
+
+def test_aligned_metrics_can_skip_matcher_failures():
+    class FailingMatcher:
+        def __call__(self, score_note_array, performance_note_array):
+            raise IndexError("synthetic parangonar failure")
+
+    original_getter = eval_module.get_dual_dtw_note_matcher
+    eval_module.get_dual_dtw_note_matcher = lambda: FailingMatcher()
+    try:
+        metrics = compute_aligned_note_detection_metrics(
+            references=["tempo:120 note:s1:f3 wait:480 note:s2:f5 nfx:slide:1 end"],
+            predictions=["tempo:120 note:s1:f3 wait:240 note:s2:f5 nfx:slide:1 end"],
+            aligned_note_duration_tick_tolerance=96,
+            skip_failed_aligned_examples=True,
+        )
+    finally:
+        eval_module.get_dual_dtw_note_matcher = original_getter
+
+    assert metrics["aligned_pitch_f1"] == 0.0
+    assert metrics["aligned_string_fret_f1"] == 0.0
+    assert metrics["aligned_pitch_rhythm"] == 0.0
+    assert metrics["aligned_string_fret_rhythm"] == 0.0
+    assert metrics["aligned_pitch_duration_f1"] == 0.0
+    assert metrics["aligned_string_fret_duration_f1"] == 0.0
+    assert metrics["aligned_nfx_exact_f1"] == 0.0
+    assert metrics["aligned_nfx_slide_f1"] == 0.0
+    assert metrics["aligned_examples_skipped"] == 1.0
+
+
+def test_aligned_metrics_skip_counts_only_failed_multi_note_matcher_examples():
+    class ConditionalMatcher:
+        def __call__(self, score_note_array, performance_note_array):
+            if len(score_note_array) == 2 and len(performance_note_array) == 2:
+                raise IndexError("synthetic parangonar failure")
+            return [
+                {
+                    "label": "match",
+                    "score_id": str(score_note_array["id"][0]),
+                    "performance_id": str(performance_note_array["id"][0]),
+                }
+            ]
+
+    original_getter = eval_module.get_dual_dtw_note_matcher
+    eval_module.get_dual_dtw_note_matcher = lambda: ConditionalMatcher()
+    try:
+        metrics = compute_aligned_note_detection_metrics(
+            references=[
+                "tempo:120 note:s1:f3 wait:480 note:s2:f5 end",
+                "tempo:120 note:s1:f3 nfx:hammer end",
+            ],
+            predictions=[
+                "tempo:120 note:s1:f3 wait:240 note:s2:f5 end",
+                "tempo:120 note:s1:f3 nfx:hammer end",
+            ],
+            aligned_note_duration_tick_tolerance=96,
+            skip_failed_aligned_examples=True,
+        )
+    finally:
+        eval_module.get_dual_dtw_note_matcher = original_getter
+
+    assert metrics["aligned_pitch_f1"] == 1.0
+    assert metrics["aligned_string_fret_f1"] == 1.0
+    assert metrics["aligned_pitch_rhythm"] == 1.0
+    assert metrics["aligned_string_fret_rhythm"] == 1.0
+    assert metrics["aligned_pitch_duration_f1"] == 1.0
+    assert metrics["aligned_string_fret_duration_f1"] == 1.0
+    assert metrics["aligned_nfx_exact_f1"] == 1.0
+    assert metrics["aligned_nfx_hammer_f1"] == 1.0
+    assert metrics["aligned_examples_skipped"] == 1.0
 
 
 def test_aligned_nfx_metrics_score_multiple_tokens_individually():
