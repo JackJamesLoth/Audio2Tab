@@ -39,6 +39,7 @@ DEFAULT_PER_DEVICE_EVAL_BATCH_SIZE = 32
 DEFAULT_DATALOADER_NUM_WORKERS = 4
 DEFAULT_NOTE_TIME_TOLERANCE_MS = 50.0
 DEFAULT_NOTE_TICK_TOLERANCE = 96
+DEFAULT_ALIGNED_NOTE_DURATION_TICK_TOLERANCE = 96
 DEFAULT_FX_IGNORE_TOKEN_LIST_PATH = Path("/data/home/acw644/Audio2Tab/notebooks/synthtab_token_filter.json")
 STANDARD_GUITAR_STRING_PITCHS = {
     1: 64,
@@ -48,7 +49,6 @@ STANDARD_GUITAR_STRING_PITCHS = {
     5: 45,
     6: 40,
 }
-ALIGNED_NOTE_DUMMY_DURATION = 1.0
 _DUAL_DTW_NOTE_MATCHER: Any = None
 
 
@@ -157,6 +157,12 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=DEFAULT_NOTE_TICK_TOLERANCE,
         help="Maximum onset difference in cumulative wait ticks for tick-based note matching.",
+    )
+    parser.add_argument(
+        "--aligned_note_duration_tick_tolerance",
+        type=int,
+        default=DEFAULT_ALIGNED_NOTE_DURATION_TICK_TOLERANCE,
+        help="Maximum duration difference in cumulative wait ticks for duration-aware aligned note matching.",
     )
     parser.add_argument(
         "--dev",
@@ -298,6 +304,8 @@ def build_eval_dataset(
 class NoteEvent:
     onset_seconds: float
     onset_ticks: int
+    duration_seconds: float
+    duration_ticks: int
     string_value: int
     fret_value: int
     pitch_value: int
@@ -337,6 +345,8 @@ def extract_note_events_from_text(text: str, allow_malformed: bool) -> List[Note
                     NoteEvent(
                         onset_seconds=current_time,
                         onset_ticks=current_ticks,
+                        duration_seconds=0.0,
+                        duration_ticks=0,
                         string_value=string_value,
                         fret_value=fret_value,
                         pitch_value=compute_note_pitch(string_value, fret_value),
@@ -352,6 +362,8 @@ def extract_note_events_from_text(text: str, allow_malformed: bool) -> List[Note
                     note_events[current_note_index] = NoteEvent(
                         onset_seconds=current_event.onset_seconds,
                         onset_ticks=current_event.onset_ticks,
+                        duration_seconds=current_event.duration_seconds,
+                        duration_ticks=current_event.duration_ticks,
                         string_value=current_event.string_value,
                         fret_value=current_event.fret_value,
                         pitch_value=current_event.pitch_value,
@@ -373,11 +385,39 @@ def extract_note_events_from_text(text: str, allow_malformed: bool) -> List[Note
             if token in {"new_measure", "end"}:
                 current_note_index = None
 
-        return note_events
+        return derive_note_event_durations(note_events)
     except Exception:
         if allow_malformed:
             return []
         raise
+
+
+def derive_note_event_durations(note_events: Sequence[NoteEvent]) -> List[NoteEvent]:
+    if not note_events:
+        return []
+
+    derived_events: List[NoteEvent] = []
+    for index, event in enumerate(note_events):
+        if index + 1 < len(note_events):
+            next_event = note_events[index + 1]
+            duration_ticks = max(0, next_event.onset_ticks - event.onset_ticks)
+            duration_seconds = max(0.0, next_event.onset_seconds - event.onset_seconds)
+        else:
+            duration_ticks = 0
+            duration_seconds = 0.0
+        derived_events.append(
+            NoteEvent(
+                onset_seconds=event.onset_seconds,
+                onset_ticks=event.onset_ticks,
+                duration_seconds=duration_seconds,
+                duration_ticks=duration_ticks,
+                string_value=event.string_value,
+                fret_value=event.fret_value,
+                pitch_value=event.pitch_value,
+                has_dead_fx=event.has_dead_fx,
+            )
+        )
+    return derived_events
 
 
 def build_note_identity(event: NoteEvent, identity_mode: str) -> Any:
@@ -534,9 +574,15 @@ def build_aligned_note_metric_template() -> Dict[str, float]:
         "aligned_pitch_precision": 0.0,
         "aligned_pitch_recall": 0.0,
         "aligned_pitch_f1": 0.0,
+        "aligned_pitch_duration_precision": 0.0,
+        "aligned_pitch_duration_recall": 0.0,
+        "aligned_pitch_duration_f1": 0.0,
         "aligned_string_fret_precision": 0.0,
         "aligned_string_fret_recall": 0.0,
         "aligned_string_fret_f1": 0.0,
+        "aligned_string_fret_duration_precision": 0.0,
+        "aligned_string_fret_duration_recall": 0.0,
+        "aligned_string_fret_duration_f1": 0.0,
     }
 
 
@@ -567,7 +613,7 @@ def build_score_note_array(note_events: Sequence[NoteEvent]) -> np.ndarray:
                 f"ref_{index}",
                 event.pitch_value,
                 float(event.onset_ticks),
-                ALIGNED_NOTE_DUMMY_DURATION,
+                float(event.duration_ticks),
                 False,
             )
             for index, event in enumerate(note_events)
@@ -589,7 +635,7 @@ def build_performance_note_array(note_events: Sequence[NoteEvent]) -> np.ndarray
                 f"pred_{index}",
                 event.pitch_value,
                 float(event.onset_ticks),
-                ALIGNED_NOTE_DUMMY_DURATION,
+                float(event.duration_ticks),
             )
             for index, event in enumerate(note_events)
         ],
@@ -624,6 +670,7 @@ def compute_aligned_identity_counts(
     reference_id_to_event: Dict[str, NoteEvent],
     prediction_id_to_event: Dict[str, NoteEvent],
     identity_mode: str,
+    duration_tick_tolerance: Optional[int] = None,
 ) -> Tuple[int, int, int]:
     true_positives = 0
     false_positives = 0
@@ -638,7 +685,15 @@ def compute_aligned_identity_counts(
                 false_positives += prediction_event is not None
                 false_negatives += reference_event is not None
                 continue
-            if build_note_identity(reference_event, identity_mode) == build_note_identity(prediction_event, identity_mode):
+            identities_match = build_note_identity(reference_event, identity_mode) == build_note_identity(
+                prediction_event, identity_mode
+            )
+            duration_matches = True
+            if duration_tick_tolerance is not None:
+                duration_matches = abs(reference_event.duration_ticks - prediction_event.duration_ticks) <= int(
+                    duration_tick_tolerance
+                )
+            if identities_match and duration_matches:
                 true_positives += 1
             else:
                 false_positives += 1
@@ -654,10 +709,13 @@ def compute_aligned_identity_counts(
 def compute_aligned_note_detection_metrics(
     references: Sequence[str],
     predictions: Sequence[str],
+    aligned_note_duration_tick_tolerance: int,
 ) -> Dict[str, float]:
     counts_by_metric: Dict[str, Dict[str, int]] = {
         "aligned_pitch": {"tp": 0, "fp": 0, "fn": 0},
+        "aligned_pitch_duration": {"tp": 0, "fp": 0, "fn": 0},
         "aligned_string_fret": {"tp": 0, "fp": 0, "fn": 0},
+        "aligned_string_fret_duration": {"tp": 0, "fp": 0, "fn": 0},
     }
 
     matcher = get_dual_dtw_note_matcher()
@@ -669,12 +727,12 @@ def compute_aligned_note_detection_metrics(
         if not reference_events and not prediction_events:
             continue
         if not reference_events:
-            counts_by_metric["aligned_pitch"]["fp"] += len(prediction_events)
-            counts_by_metric["aligned_string_fret"]["fp"] += len(prediction_events)
+            for metric_prefix in counts_by_metric:
+                counts_by_metric[metric_prefix]["fp"] += len(prediction_events)
             continue
         if not prediction_events:
-            counts_by_metric["aligned_pitch"]["fn"] += len(reference_events)
-            counts_by_metric["aligned_string_fret"]["fn"] += len(reference_events)
+            for metric_prefix in counts_by_metric:
+                counts_by_metric[metric_prefix]["fn"] += len(reference_events)
             continue
 
         score_note_array = build_score_note_array(reference_events)
@@ -689,13 +747,18 @@ def compute_aligned_note_detection_metrics(
 
         for metric_prefix, identity_mode in (
             ("aligned_pitch", "pitch"),
+            ("aligned_pitch_duration", "pitch"),
             ("aligned_string_fret", "string_fret"),
+            ("aligned_string_fret_duration", "string_fret"),
         ):
             tp, fp, fn = compute_aligned_identity_counts(
                 alignment=alignment,
                 reference_id_to_event=reference_id_to_event,
                 prediction_id_to_event=prediction_id_to_event,
                 identity_mode=identity_mode,
+                duration_tick_tolerance=(
+                    aligned_note_duration_tick_tolerance if metric_prefix.endswith("_duration") else None
+                ),
             )
             counts_by_metric[metric_prefix]["tp"] += tp
             counts_by_metric[metric_prefix]["fp"] += fp
@@ -1026,6 +1089,7 @@ def evaluate_checkpoint_on_dataset(
     dataloader_num_workers: int,
     note_time_tolerance_ms: float,
     note_tick_tolerance: int,
+    aligned_note_duration_tick_tolerance: int,
     ignored_fx_tokens: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     inference_imports, tokenizer, feature_extractor, model, device = load_eval_model_bundle(
@@ -1077,6 +1141,7 @@ def evaluate_checkpoint_on_dataset(
         compute_aligned_note_detection_metrics(
             references=decoded_references,
             predictions=decoded_predictions,
+            aligned_note_duration_tick_tolerance=aligned_note_duration_tick_tolerance,
         )
     )
     metrics.update(
@@ -1213,6 +1278,7 @@ def main() -> None:
                 dataloader_num_workers=args.dataloader_num_workers,
                 note_time_tolerance_ms=args.note_time_tolerance_ms,
                 note_tick_tolerance=args.note_tick_tolerance,
+                aligned_note_duration_tick_tolerance=args.aligned_note_duration_tick_tolerance,
                 ignored_fx_tokens=ignored_fx_tokens if manifest_uses_fx_filter else None,
             )
             aggregate_rows.append(
