@@ -19,6 +19,8 @@ def test_aligned_metrics_perfect_match_is_one():
 
     assert metrics["aligned_pitch_f1"] == 1.0
     assert metrics["aligned_string_fret_f1"] == 1.0
+    assert metrics["aligned_pitch_rhythm"] == 1.0
+    assert metrics["aligned_string_fret_rhythm"] == 1.0
     assert metrics["aligned_pitch_duration_f1"] == 1.0
     assert metrics["aligned_string_fret_duration_f1"] == 1.0
 
@@ -62,6 +64,8 @@ def test_aligned_pitch_can_match_when_string_fret_differs():
 
     assert metrics["aligned_pitch_f1"] == 1.0
     assert metrics["aligned_string_fret_f1"] == 0.0
+    assert metrics["aligned_pitch_rhythm"] == 1.0
+    assert metrics["aligned_string_fret_rhythm"] == 0.0
     assert metrics["aligned_pitch_duration_f1"] == 1.0
     assert metrics["aligned_string_fret_duration_f1"] == 0.0
 
@@ -75,8 +79,32 @@ def test_duration_variants_drop_when_durations_do_not_match():
 
     assert metrics["aligned_pitch_f1"] == 1.0
     assert metrics["aligned_string_fret_f1"] == 1.0
+    assert metrics["aligned_pitch_rhythm"] == 0.75
+    assert metrics["aligned_string_fret_rhythm"] == 0.75
     assert metrics["aligned_pitch_duration_f1"] == 0.5
     assert metrics["aligned_string_fret_duration_f1"] == 0.5
+
+
+def test_rhythm_scores_allow_duration_difference_within_100ms():
+    metrics = compute_aligned_note_detection_metrics(
+        references=["tempo:120 note:s1:f3 wait:480 note:s2:f5 end"],
+        predictions=["tempo:120 note:s1:f3 wait:420 note:s2:f5 end"],
+        aligned_note_duration_tick_tolerance=96,
+    )
+
+    assert metrics["aligned_pitch_rhythm"] == 1.0
+    assert metrics["aligned_string_fret_rhythm"] == 1.0
+
+
+def test_rhythm_scores_decay_above_100ms_window():
+    metrics = compute_aligned_note_detection_metrics(
+        references=["tempo:120 note:s1:f3 wait:480 note:s2:f5 end"],
+        predictions=["tempo:120 note:s1:f3 wait:240 note:s2:f5 end"],
+        aligned_note_duration_tick_tolerance=96,
+    )
+
+    assert metrics["aligned_pitch_rhythm"] == 0.75
+    assert metrics["aligned_string_fret_rhythm"] == 0.75
 
 
 def test_aligned_dead_note_semantics_match_existing_identity_rules():
@@ -88,6 +116,8 @@ def test_aligned_dead_note_semantics_match_existing_identity_rules():
 
     assert metrics["aligned_pitch_f1"] == 1.0
     assert metrics["aligned_string_fret_f1"] == 0.0
+    assert metrics["aligned_pitch_rhythm"] == 1.0
+    assert metrics["aligned_string_fret_rhythm"] == 0.0
     assert metrics["aligned_pitch_duration_f1"] == 1.0
     assert metrics["aligned_string_fret_duration_f1"] == 0.0
 
@@ -107,6 +137,8 @@ def test_aligned_metrics_ignore_non_note_goat_tokens():
 
     assert metrics["aligned_pitch_f1"] == 1.0
     assert metrics["aligned_string_fret_f1"] == 1.0
+    assert metrics["aligned_pitch_rhythm"] == 1.0
+    assert metrics["aligned_string_fret_rhythm"] == 1.0
     assert metrics["aligned_pitch_duration_f1"] == 1.0
     assert metrics["aligned_string_fret_duration_f1"] == 1.0
 
@@ -120,6 +152,8 @@ def test_aligned_malformed_prediction_returns_zero_matches():
 
     assert metrics["aligned_pitch_f1"] == 0.0
     assert metrics["aligned_string_fret_f1"] == 0.0
+    assert metrics["aligned_pitch_rhythm"] == 0.0
+    assert metrics["aligned_string_fret_rhythm"] == 0.0
     assert metrics["aligned_pitch_duration_f1"] == 0.0
     assert metrics["aligned_string_fret_duration_f1"] == 0.0
 
@@ -138,10 +172,14 @@ def test_aligned_empty_sequence_edge_cases_are_stable():
 
     assert empty_empty["aligned_pitch_f1"] == 0.0
     assert empty_empty["aligned_string_fret_f1"] == 0.0
+    assert empty_empty["aligned_pitch_rhythm"] == 0.0
+    assert empty_empty["aligned_string_fret_rhythm"] == 0.0
     assert empty_empty["aligned_pitch_duration_f1"] == 0.0
     assert empty_empty["aligned_string_fret_duration_f1"] == 0.0
     assert empty_prediction["aligned_pitch_f1"] == 0.0
     assert empty_prediction["aligned_string_fret_f1"] == 0.0
+    assert empty_prediction["aligned_pitch_rhythm"] == 0.0
+    assert empty_prediction["aligned_string_fret_rhythm"] == 0.0
     assert empty_prediction["aligned_pitch_duration_f1"] == 0.0
     assert empty_prediction["aligned_string_fret_duration_f1"] == 0.0
 

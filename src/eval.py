@@ -574,12 +574,14 @@ def build_aligned_note_metric_template() -> Dict[str, float]:
         "aligned_pitch_precision": 0.0,
         "aligned_pitch_recall": 0.0,
         "aligned_pitch_f1": 0.0,
+        "aligned_pitch_rhythm": 0.0,
         "aligned_pitch_duration_precision": 0.0,
         "aligned_pitch_duration_recall": 0.0,
         "aligned_pitch_duration_f1": 0.0,
         "aligned_string_fret_precision": 0.0,
         "aligned_string_fret_recall": 0.0,
         "aligned_string_fret_f1": 0.0,
+        "aligned_string_fret_rhythm": 0.0,
         "aligned_string_fret_duration_precision": 0.0,
         "aligned_string_fret_duration_recall": 0.0,
         "aligned_string_fret_duration_f1": 0.0,
@@ -706,6 +708,40 @@ def compute_aligned_identity_counts(
     return true_positives, false_positives, false_negatives
 
 
+def compute_pair_rhythm_score(reference_event: NoteEvent, prediction_event: NoteEvent) -> float:
+    reference_duration_ms = float(reference_event.duration_seconds) * 1000.0
+    prediction_duration_ms = float(prediction_event.duration_seconds) * 1000.0
+    duration_difference_ms = abs(reference_duration_ms - prediction_duration_ms)
+    if duration_difference_ms <= 100.0:
+        return 1.0
+    if reference_duration_ms <= 0.0:
+        return 0.0
+    return max(0.0, 1.0 - (duration_difference_ms / reference_duration_ms))
+
+
+def compute_aligned_rhythm_score(
+    alignment: Sequence[Dict[str, Any]],
+    reference_id_to_event: Dict[str, NoteEvent],
+    prediction_id_to_event: Dict[str, NoteEvent],
+    identity_mode: str,
+) -> float:
+    scores: List[float] = []
+    for entry in alignment:
+        if entry.get("label") != "match":
+            continue
+        reference_event = reference_id_to_event.get(str(entry["score_id"]))
+        prediction_event = prediction_id_to_event.get(str(entry["performance_id"]))
+        if reference_event is None or prediction_event is None:
+            continue
+        if build_note_identity(reference_event, identity_mode) != build_note_identity(prediction_event, identity_mode):
+            continue
+        scores.append(compute_pair_rhythm_score(reference_event, prediction_event))
+
+    if not scores:
+        return 0.0
+    return sum(scores) / len(scores)
+
+
 def compute_aligned_note_detection_metrics(
     references: Sequence[str],
     predictions: Sequence[str],
@@ -716,6 +752,10 @@ def compute_aligned_note_detection_metrics(
         "aligned_pitch_duration": {"tp": 0, "fp": 0, "fn": 0},
         "aligned_string_fret": {"tp": 0, "fp": 0, "fn": 0},
         "aligned_string_fret_duration": {"tp": 0, "fp": 0, "fn": 0},
+    }
+    rhythm_scores = {
+        "aligned_pitch_rhythm": [],
+        "aligned_string_fret_rhythm": [],
     }
 
     matcher = get_dual_dtw_note_matcher()
@@ -744,6 +784,23 @@ def compute_aligned_note_detection_metrics(
 
         reference_id_to_event = {f"ref_{index}": event for index, event in enumerate(reference_events)}
         prediction_id_to_event = {f"pred_{index}": event for index, event in enumerate(prediction_events)}
+
+        rhythm_scores["aligned_pitch_rhythm"].append(
+            compute_aligned_rhythm_score(
+                alignment=alignment,
+                reference_id_to_event=reference_id_to_event,
+                prediction_id_to_event=prediction_id_to_event,
+                identity_mode="pitch",
+            )
+        )
+        rhythm_scores["aligned_string_fret_rhythm"].append(
+            compute_aligned_rhythm_score(
+                alignment=alignment,
+                reference_id_to_event=reference_id_to_event,
+                prediction_id_to_event=prediction_id_to_event,
+                identity_mode="string_fret",
+            )
+        )
 
         for metric_prefix, identity_mode in (
             ("aligned_pitch", "pitch"),
@@ -774,6 +831,8 @@ def compute_aligned_note_detection_metrics(
         metrics[f"{metric_prefix}_precision"] = precision
         metrics[f"{metric_prefix}_recall"] = recall
         metrics[f"{metric_prefix}_f1"] = f1
+    for metric_name, values in rhythm_scores.items():
+        metrics[metric_name] = 0.0 if not values else sum(values) / len(values)
     return metrics
 
 
