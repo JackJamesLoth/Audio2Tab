@@ -18,8 +18,11 @@ def test_extract_note_events_attaches_dead_fx_to_current_note_only():
 
     assert len(events) == 3
     assert events[0].has_dead_fx is True
+    assert events[0].nfx_tokens == ("nfx:dead",)
     assert events[1].has_dead_fx is False
+    assert events[1].nfx_tokens == ()
     assert events[2].has_dead_fx is False
+    assert events[2].nfx_tokens == ("nfx:palm_mute",)
 
 
 def test_dead_note_pitch_matches_even_when_pitch_differs():

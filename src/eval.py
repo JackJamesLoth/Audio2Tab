@@ -1,9 +1,10 @@
 import argparse
 import csv
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -310,6 +311,7 @@ class NoteEvent:
     fret_value: int
     pitch_value: int
     has_dead_fx: bool
+    nfx_tokens: Tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -351,13 +353,14 @@ def extract_note_events_from_text(text: str, allow_malformed: bool) -> List[Note
                         fret_value=fret_value,
                         pitch_value=compute_note_pitch(string_value, fret_value),
                         has_dead_fx=False,
+                        nfx_tokens=(),
                     )
                 )
                 current_note_index = len(note_events) - 1
                 continue
 
             if token.startswith("nfx:"):
-                if current_note_index is not None and token == "nfx:dead":
+                if current_note_index is not None:
                     current_event = note_events[current_note_index]
                     note_events[current_note_index] = NoteEvent(
                         onset_seconds=current_event.onset_seconds,
@@ -367,7 +370,8 @@ def extract_note_events_from_text(text: str, allow_malformed: bool) -> List[Note
                         string_value=current_event.string_value,
                         fret_value=current_event.fret_value,
                         pitch_value=current_event.pitch_value,
-                        has_dead_fx=True,
+                        has_dead_fx=current_event.has_dead_fx or token == "nfx:dead",
+                        nfx_tokens=current_event.nfx_tokens + (token,),
                     )
                 continue
 
@@ -415,6 +419,7 @@ def derive_note_event_durations(note_events: Sequence[NoteEvent]) -> List[NoteEv
                 fret_value=event.fret_value,
                 pitch_value=event.pitch_value,
                 has_dead_fx=event.has_dead_fx,
+                nfx_tokens=event.nfx_tokens,
             )
         )
     return derived_events
@@ -570,7 +575,7 @@ def compute_precision_recall_f1(true_positives: int, false_positives: int, false
 
 
 def build_aligned_note_metric_template() -> Dict[str, float]:
-    return {
+    metrics = {
         "aligned_pitch_precision": 0.0,
         "aligned_pitch_recall": 0.0,
         "aligned_pitch_f1": 0.0,
@@ -586,6 +591,91 @@ def build_aligned_note_metric_template() -> Dict[str, float]:
         "aligned_string_fret_duration_recall": 0.0,
         "aligned_string_fret_duration_f1": 0.0,
     }
+    for metric_prefix in (
+        "aligned_nfx_exact",
+        "aligned_nfx_type",
+        "aligned_nfx_bend",
+        "aligned_nfx_hammer",
+        "aligned_nfx_slide",
+        "aligned_nfx_palm_mute",
+        "aligned_nfx_dead",
+    ):
+        metrics[f"{metric_prefix}_precision"] = 0.0
+        metrics[f"{metric_prefix}_recall"] = 0.0
+        metrics[f"{metric_prefix}_f1"] = 0.0
+    return metrics
+
+
+def build_note_nfx_identity(token: str, identity_mode: str) -> str:
+    if not token.startswith("nfx:"):
+        return ""
+    if identity_mode == "exact":
+        return token
+    if identity_mode == "type":
+        return build_fx_type_token(token)
+    if identity_mode == "bend":
+        return "nfx:bend" if token.startswith("nfx:bend:") else ""
+    if identity_mode == "slide":
+        return "nfx:slide" if token.startswith("nfx:slide:") else ""
+    if identity_mode == "hammer":
+        return "nfx:hammer" if token == "nfx:hammer" else ""
+    if identity_mode == "palm_mute":
+        return "nfx:palm_mute" if token == "nfx:palm_mute" else ""
+    if identity_mode == "dead":
+        return "nfx:dead" if token == "nfx:dead" else ""
+    raise ValueError(f"Unsupported note nfx identity mode: {identity_mode}")
+
+
+def build_note_nfx_counter(event: Optional[NoteEvent], identity_mode: str) -> Counter[str]:
+    if event is None:
+        return Counter()
+    identities = [
+        identity
+        for identity in (build_note_nfx_identity(token, identity_mode) for token in event.nfx_tokens)
+        if identity
+    ]
+    return Counter(identities)
+
+
+def count_counter_overlap(reference_counter: Counter[str], prediction_counter: Counter[str]) -> Tuple[int, int, int]:
+    true_positives = sum(min(reference_counter[key], prediction_counter[key]) for key in set(reference_counter) | set(prediction_counter))
+    false_positives = sum(prediction_counter.values()) - true_positives
+    false_negatives = sum(reference_counter.values()) - true_positives
+    return true_positives, false_positives, false_negatives
+
+
+def compute_aligned_nfx_counts(
+    alignment: Sequence[Dict[str, Any]],
+    reference_id_to_event: Dict[str, NoteEvent],
+    prediction_id_to_event: Dict[str, NoteEvent],
+    identity_mode: str,
+) -> Tuple[int, int, int]:
+    true_positives = 0
+    false_positives = 0
+    false_negatives = 0
+
+    for entry in alignment:
+        label = entry.get("label")
+        if label == "match":
+            reference_event = reference_id_to_event.get(str(entry["score_id"]))
+            prediction_event = prediction_id_to_event.get(str(entry["performance_id"]))
+        elif label == "deletion":
+            reference_event = reference_id_to_event.get(str(entry["score_id"]))
+            prediction_event = None
+        elif label == "insertion":
+            reference_event = None
+            prediction_event = prediction_id_to_event.get(str(entry["performance_id"]))
+        else:
+            continue
+
+        reference_counter = build_note_nfx_counter(reference_event, identity_mode)
+        prediction_counter = build_note_nfx_counter(prediction_event, identity_mode)
+        tp, fp, fn = count_counter_overlap(reference_counter, prediction_counter)
+        true_positives += tp
+        false_positives += fp
+        false_negatives += fn
+
+    return true_positives, false_positives, false_negatives
 
 
 def get_dual_dtw_note_matcher() -> Any:
@@ -752,6 +842,13 @@ def compute_aligned_note_detection_metrics(
         "aligned_pitch_duration": {"tp": 0, "fp": 0, "fn": 0},
         "aligned_string_fret": {"tp": 0, "fp": 0, "fn": 0},
         "aligned_string_fret_duration": {"tp": 0, "fp": 0, "fn": 0},
+        "aligned_nfx_exact": {"tp": 0, "fp": 0, "fn": 0},
+        "aligned_nfx_type": {"tp": 0, "fp": 0, "fn": 0},
+        "aligned_nfx_bend": {"tp": 0, "fp": 0, "fn": 0},
+        "aligned_nfx_hammer": {"tp": 0, "fp": 0, "fn": 0},
+        "aligned_nfx_slide": {"tp": 0, "fp": 0, "fn": 0},
+        "aligned_nfx_palm_mute": {"tp": 0, "fp": 0, "fn": 0},
+        "aligned_nfx_dead": {"tp": 0, "fp": 0, "fn": 0},
     }
     rhythm_scores = {
         "aligned_pitch_rhythm": [],
@@ -759,6 +856,27 @@ def compute_aligned_note_detection_metrics(
     }
 
     matcher = get_dual_dtw_note_matcher()
+    aligned_nfx_metric_prefixes = (
+        "aligned_nfx_exact",
+        "aligned_nfx_type",
+        "aligned_nfx_bend",
+        "aligned_nfx_hammer",
+        "aligned_nfx_slide",
+        "aligned_nfx_palm_mute",
+        "aligned_nfx_dead",
+    )
+    aligned_nfx_metric_modes = (
+        ("aligned_nfx_exact", "exact"),
+        ("aligned_nfx_type", "type"),
+        ("aligned_nfx_bend", "bend"),
+        ("aligned_nfx_hammer", "hammer"),
+        ("aligned_nfx_slide", "slide"),
+        ("aligned_nfx_palm_mute", "palm_mute"),
+        ("aligned_nfx_dead", "dead"),
+    )
+    aligned_note_metric_prefixes = tuple(
+        metric_prefix for metric_prefix in counts_by_metric if metric_prefix not in aligned_nfx_metric_prefixes
+    )
 
     for example_index, (reference_text, prediction_text) in enumerate(zip(references, predictions)):
         reference_events = extract_note_events_from_text(reference_text, allow_malformed=False)
@@ -767,12 +885,20 @@ def compute_aligned_note_detection_metrics(
         if not reference_events and not prediction_events:
             continue
         if not reference_events:
-            for metric_prefix in counts_by_metric:
+            for metric_prefix in aligned_note_metric_prefixes:
                 counts_by_metric[metric_prefix]["fp"] += len(prediction_events)
+            for metric_prefix, identity_mode in aligned_nfx_metric_modes:
+                counts_by_metric[metric_prefix]["fp"] += sum(
+                    sum(build_note_nfx_counter(event, identity_mode).values()) for event in prediction_events
+                )
             continue
         if not prediction_events:
-            for metric_prefix in counts_by_metric:
+            for metric_prefix in aligned_note_metric_prefixes:
                 counts_by_metric[metric_prefix]["fn"] += len(reference_events)
+            for metric_prefix, identity_mode in aligned_nfx_metric_modes:
+                counts_by_metric[metric_prefix]["fn"] += sum(
+                    sum(build_note_nfx_counter(event, identity_mode).values()) for event in reference_events
+                )
             continue
 
         score_note_array = build_score_note_array(reference_events)
@@ -824,6 +950,17 @@ def compute_aligned_note_detection_metrics(
                 duration_tick_tolerance=(
                     aligned_note_duration_tick_tolerance if metric_prefix.endswith("_duration") else None
                 ),
+            )
+            counts_by_metric[metric_prefix]["tp"] += tp
+            counts_by_metric[metric_prefix]["fp"] += fp
+            counts_by_metric[metric_prefix]["fn"] += fn
+
+        for metric_prefix, identity_mode in aligned_nfx_metric_modes:
+            tp, fp, fn = compute_aligned_nfx_counts(
+                alignment=alignment,
+                reference_id_to_event=reference_id_to_event,
+                prediction_id_to_event=prediction_id_to_event,
+                identity_mode=identity_mode,
             )
             counts_by_metric[metric_prefix]["tp"] += tp
             counts_by_metric[metric_prefix]["fp"] += fp
