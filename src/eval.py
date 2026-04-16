@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
+
 from infer import lazy_import_inference_modules, resolve_device
 from train import (
     compute_token_accuracy,
@@ -46,6 +48,8 @@ STANDARD_GUITAR_STRING_PITCHS = {
     5: 45,
     6: 40,
 }
+ALIGNED_NOTE_DUMMY_DURATION = 1.0
+_DUAL_DTW_NOTE_MATCHER: Any = None
 
 
 def parse_args() -> argparse.Namespace:
@@ -525,6 +529,191 @@ def compute_precision_recall_f1(true_positives: int, false_positives: int, false
     return precision, recall, f1
 
 
+def build_aligned_note_metric_template() -> Dict[str, float]:
+    return {
+        "aligned_pitch_precision": 0.0,
+        "aligned_pitch_recall": 0.0,
+        "aligned_pitch_f1": 0.0,
+        "aligned_string_fret_precision": 0.0,
+        "aligned_string_fret_recall": 0.0,
+        "aligned_string_fret_f1": 0.0,
+    }
+
+
+def get_dual_dtw_note_matcher() -> Any:
+    global _DUAL_DTW_NOTE_MATCHER
+    if _DUAL_DTW_NOTE_MATCHER is None:
+        try:
+            from parangonar.match import DualDTWNoteMatcher
+        except ImportError as exc:
+            raise RuntimeError(
+                "Aligned note metrics require parangonar to be installed in the evaluation environment."
+            ) from exc
+        _DUAL_DTW_NOTE_MATCHER = DualDTWNoteMatcher()
+    return _DUAL_DTW_NOTE_MATCHER
+
+
+def build_score_note_array(note_events: Sequence[NoteEvent]) -> np.ndarray:
+    fields = [
+        ("id", "U64"),
+        ("pitch", "i4"),
+        ("onset_beat", "f4"),
+        ("duration_beat", "f4"),
+        ("is_grace", "?"),
+    ]
+    return np.array(
+        [
+            (
+                f"ref_{index}",
+                event.pitch_value,
+                float(event.onset_ticks),
+                ALIGNED_NOTE_DUMMY_DURATION,
+                False,
+            )
+            for index, event in enumerate(note_events)
+        ],
+        dtype=fields,
+    )
+
+
+def build_performance_note_array(note_events: Sequence[NoteEvent]) -> np.ndarray:
+    fields = [
+        ("id", "U64"),
+        ("pitch", "i4"),
+        ("onset_sec", "f4"),
+        ("duration_sec", "f4"),
+    ]
+    return np.array(
+        [
+            (
+                f"pred_{index}",
+                event.pitch_value,
+                float(event.onset_ticks),
+                ALIGNED_NOTE_DUMMY_DURATION,
+            )
+            for index, event in enumerate(note_events)
+        ],
+        dtype=fields,
+    )
+
+
+def build_trivial_alignment(
+    score_note_array: np.ndarray,
+    performance_note_array: np.ndarray,
+) -> List[Dict[str, str]]:
+    alignment: List[Dict[str, str]] = []
+    shared_count = min(len(score_note_array), len(performance_note_array))
+
+    for index in range(shared_count):
+        alignment.append(
+            {
+                "label": "match",
+                "score_id": str(score_note_array["id"][index]),
+                "performance_id": str(performance_note_array["id"][index]),
+            }
+        )
+    for index in range(shared_count, len(score_note_array)):
+        alignment.append({"label": "deletion", "score_id": str(score_note_array["id"][index])})
+    for index in range(shared_count, len(performance_note_array)):
+        alignment.append({"label": "insertion", "performance_id": str(performance_note_array["id"][index])})
+    return alignment
+
+
+def compute_aligned_identity_counts(
+    alignment: Sequence[Dict[str, Any]],
+    reference_id_to_event: Dict[str, NoteEvent],
+    prediction_id_to_event: Dict[str, NoteEvent],
+    identity_mode: str,
+) -> Tuple[int, int, int]:
+    true_positives = 0
+    false_positives = 0
+    false_negatives = 0
+
+    for entry in alignment:
+        label = entry.get("label")
+        if label == "match":
+            reference_event = reference_id_to_event.get(str(entry["score_id"]))
+            prediction_event = prediction_id_to_event.get(str(entry["performance_id"]))
+            if reference_event is None or prediction_event is None:
+                false_positives += prediction_event is not None
+                false_negatives += reference_event is not None
+                continue
+            if build_note_identity(reference_event, identity_mode) == build_note_identity(prediction_event, identity_mode):
+                true_positives += 1
+            else:
+                false_positives += 1
+                false_negatives += 1
+        elif label == "deletion":
+            false_negatives += 1
+        elif label == "insertion":
+            false_positives += 1
+
+    return true_positives, false_positives, false_negatives
+
+
+def compute_aligned_note_detection_metrics(
+    references: Sequence[str],
+    predictions: Sequence[str],
+) -> Dict[str, float]:
+    counts_by_metric: Dict[str, Dict[str, int]] = {
+        "aligned_pitch": {"tp": 0, "fp": 0, "fn": 0},
+        "aligned_string_fret": {"tp": 0, "fp": 0, "fn": 0},
+    }
+
+    matcher = get_dual_dtw_note_matcher()
+
+    for reference_text, prediction_text in zip(references, predictions):
+        reference_events = extract_note_events_from_text(reference_text, allow_malformed=False)
+        prediction_events = extract_note_events_from_text(prediction_text, allow_malformed=True)
+
+        if not reference_events and not prediction_events:
+            continue
+        if not reference_events:
+            counts_by_metric["aligned_pitch"]["fp"] += len(prediction_events)
+            counts_by_metric["aligned_string_fret"]["fp"] += len(prediction_events)
+            continue
+        if not prediction_events:
+            counts_by_metric["aligned_pitch"]["fn"] += len(reference_events)
+            counts_by_metric["aligned_string_fret"]["fn"] += len(reference_events)
+            continue
+
+        score_note_array = build_score_note_array(reference_events)
+        performance_note_array = build_performance_note_array(prediction_events)
+        if min(len(reference_events), len(prediction_events)) <= 1:
+            alignment = build_trivial_alignment(score_note_array, performance_note_array)
+        else:
+            alignment = matcher(score_note_array, performance_note_array)
+
+        reference_id_to_event = {f"ref_{index}": event for index, event in enumerate(reference_events)}
+        prediction_id_to_event = {f"pred_{index}": event for index, event in enumerate(prediction_events)}
+
+        for metric_prefix, identity_mode in (
+            ("aligned_pitch", "pitch"),
+            ("aligned_string_fret", "string_fret"),
+        ):
+            tp, fp, fn = compute_aligned_identity_counts(
+                alignment=alignment,
+                reference_id_to_event=reference_id_to_event,
+                prediction_id_to_event=prediction_id_to_event,
+                identity_mode=identity_mode,
+            )
+            counts_by_metric[metric_prefix]["tp"] += tp
+            counts_by_metric[metric_prefix]["fp"] += fp
+            counts_by_metric[metric_prefix]["fn"] += fn
+
+    metrics = build_aligned_note_metric_template()
+    for metric_prefix, counts in counts_by_metric.items():
+        precision, recall, f1 = compute_precision_recall_f1(
+            true_positives=counts["tp"],
+            false_positives=counts["fp"],
+            false_negatives=counts["fn"],
+        )
+        metrics[f"{metric_prefix}_precision"] = precision
+        metrics[f"{metric_prefix}_recall"] = recall
+        metrics[f"{metric_prefix}_f1"] = f1
+    return metrics
+
+
 def compute_note_detection_metrics(
     references: Sequence[str],
     predictions: Sequence[str],
@@ -882,6 +1071,12 @@ def evaluate_checkpoint_on_dataset(
             predictions=decoded_predictions,
             note_time_tolerance_ms=note_time_tolerance_ms,
             note_tick_tolerance=note_tick_tolerance,
+        )
+    )
+    metrics.update(
+        compute_aligned_note_detection_metrics(
+            references=decoded_references,
+            predictions=decoded_predictions,
         )
     )
     metrics.update(
