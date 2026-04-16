@@ -3,17 +3,20 @@
 import argparse
 import csv
 import hashlib
+import importlib
 import math
 import sys
 import wave
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Iterable, List, Sequence, Tuple
 
 
 DEFAULT_INPUT_MANIFEST = Path("/data/home/acw644/Audio2Tab/goat_manifest.csv")
 DEFAULT_OUTPUT_MANIFEST = Path("/data/home/acw644/Audio2Tab/goat_manifest_withval.csv")
+DADAGP_PACKAGE_ROOT = Path("/data/home/acw644/dadaGP-tools/package/src")
 SPLIT_ORDER = ("train", "validation", "test")
 LENGTH_WEIGHT = 100.0
 TOKEN_WEIGHT = 5.0
@@ -105,6 +108,67 @@ def read_token_counts(txt_path: Path) -> Tuple[Counter, bool]:
     return counts, True
 
 
+def count_effect_tokens(tokens: Iterable[str]) -> Counter:
+    counts: Counter = Counter()
+    for token in tokens:
+        if token.startswith("nfx:") or token.startswith("bfx:"):
+            counts[token] += 1
+    return counts
+
+
+@lru_cache(maxsize=1)
+def load_dadagp_module():
+    if str(DADAGP_PACKAGE_ROOT) not in sys.path:
+        sys.path.insert(0, str(DADAGP_PACKAGE_ROOT))
+    return importlib.import_module("dadaGP")
+
+
+def read_token_counts_from_gp(tab_path: Path, sample_id: str, txt_path: Path) -> Tuple[Counter, bool]:
+    if not tab_path.exists():
+        raise FileNotFoundError(
+            f"Token fallback failed for sample {sample_id}: missing token file {txt_path} "
+            f"and missing GP file {tab_path}"
+        )
+
+    try:
+        dada_gp = load_dadagp_module()
+    except ModuleNotFoundError as exc:
+        if exc.name == "guitarpro":
+            raise RuntimeError(
+                f"Token fallback failed for sample {sample_id}: missing token file {txt_path} "
+                f"and dadaGP-tools could not import its 'guitarpro' dependency while loading {tab_path}. "
+                "Install the PyGuitarPro package required by dadaGP-tools."
+            ) from exc
+        raise RuntimeError(
+            f"Token fallback failed for sample {sample_id}: missing token file {txt_path} "
+            f"and could not import dadaGP-tools for {tab_path}: {exc}"
+        ) from exc
+    except Exception as exc:
+        raise RuntimeError(
+            f"Token fallback failed for sample {sample_id}: missing token file {txt_path} "
+            f"and could not initialize dadaGP-tools for {tab_path}: {exc}"
+        ) from exc
+
+    try:
+        song = dada_gp.gp.parse(str(tab_path))
+        tokens = dada_gp.guitarpro2tokens(song, "unknown", roundTempo=True, verbose=False)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Token fallback failed for sample {sample_id}: missing token file {txt_path} "
+            f"and could not parse GP file {tab_path}: {exc}"
+        ) from exc
+
+    return count_effect_tokens(tokens), True
+
+
+def load_token_counts(audio_path: Path, tab_path: Path, sample_id: str) -> Tuple[Counter, bool]:
+    txt_path = audio_path.with_suffix(".txt")
+    token_counts, has_token_stats = read_token_counts(txt_path)
+    if has_token_stats:
+        return token_counts, True
+    return read_token_counts_from_gp(tab_path, sample_id, txt_path)
+
+
 def load_manifest_rows(manifest_path: Path) -> Tuple[List[Dict[str, str]], List[str]]:
     with manifest_path.open("r", newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle)
@@ -131,8 +195,8 @@ def load_items(rows: Sequence[Dict[str, str]]) -> Tuple[List[ItemRecord], int]:
             raise FileNotFoundError(f"Missing audio file referenced by manifest: {audio_path}")
 
         item_id = item_id_from_sample_id(row["sample_id"])
-        txt_path = audio_path.with_suffix(".txt")
-        token_counts, has_token_stats = read_token_counts(txt_path)
+        tab_path = Path(row["tab_path"])
+        token_counts, has_token_stats = load_token_counts(audio_path, tab_path, row["sample_id"])
         if not has_token_stats:
             missing_token_stats += 1
 
@@ -143,7 +207,7 @@ def load_items(rows: Sequence[Dict[str, str]]) -> Tuple[List[ItemRecord], int]:
                 sample_id=row["sample_id"],
                 dataset_name=row["dataset_name"],
                 audio_path=audio_path,
-                tab_path=row["tab_path"],
+                tab_path=str(tab_path),
                 duration_seconds=duration_seconds,
                 token_counts=token_counts,
                 has_token_stats=has_token_stats,

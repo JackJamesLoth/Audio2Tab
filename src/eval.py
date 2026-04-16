@@ -297,6 +297,7 @@ class NoteEvent:
     string_value: int
     fret_value: int
     pitch_value: int
+    has_dead_fx: bool
 
 
 @dataclass(frozen=True)
@@ -323,6 +324,7 @@ def extract_note_events_from_text(text: str, allow_malformed: bool) -> List[Note
         current_time = 0.0
         current_ticks = 0
         note_events: List[NoteEvent] = []
+        current_note_index: Optional[int] = None
 
         for token in tokens:
             if is_note_token(token):
@@ -334,8 +336,23 @@ def extract_note_events_from_text(text: str, allow_malformed: bool) -> List[Note
                         string_value=string_value,
                         fret_value=fret_value,
                         pitch_value=compute_note_pitch(string_value, fret_value),
+                        has_dead_fx=False,
                     )
                 )
+                current_note_index = len(note_events) - 1
+                continue
+
+            if token.startswith("nfx:"):
+                if current_note_index is not None and token == "nfx:dead":
+                    current_event = note_events[current_note_index]
+                    note_events[current_note_index] = NoteEvent(
+                        onset_seconds=current_event.onset_seconds,
+                        onset_ticks=current_event.onset_ticks,
+                        string_value=current_event.string_value,
+                        fret_value=current_event.fret_value,
+                        pitch_value=current_event.pitch_value,
+                        has_dead_fx=True,
+                    )
                 continue
 
             if is_tempo_change_token(token):
@@ -346,7 +363,11 @@ def extract_note_events_from_text(text: str, allow_malformed: bool) -> List[Note
                 wait_ticks = int(token.split(":", 1)[1])
                 current_ticks += wait_ticks
                 current_time += wait_ticks / ticks_per_second(current_tempo)
+                current_note_index = None
                 continue
+
+            if token in {"new_measure", "end"}:
+                current_note_index = None
 
         return note_events
     except Exception:
@@ -357,9 +378,11 @@ def extract_note_events_from_text(text: str, allow_malformed: bool) -> List[Note
 
 def build_note_identity(event: NoteEvent, identity_mode: str) -> Any:
     if identity_mode == "pitch":
+        if event.has_dead_fx:
+            return ("dead", True)
         return event.pitch_value
     if identity_mode == "string_fret":
-        return (event.string_value, event.fret_value)
+        return (event.string_value, event.fret_value, event.has_dead_fx)
     raise ValueError(f"Unsupported note identity mode: {identity_mode}")
 
 
