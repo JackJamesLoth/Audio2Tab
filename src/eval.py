@@ -41,6 +41,8 @@ DEFAULT_DATALOADER_NUM_WORKERS = 4
 DEFAULT_NOTE_TIME_TOLERANCE_MS = 50.0
 DEFAULT_NOTE_TICK_TOLERANCE = 96
 DEFAULT_ALIGNED_NOTE_DURATION_TICK_TOLERANCE = 96
+DEFAULT_ALIGNED_NOTE_MATCHER = "dual_dtw"
+DEFAULT_ALIGNED_FAILURE_POLICY = "fallback"
 DEFAULT_FX_IGNORE_TOKEN_LIST_PATH = Path("/data/home/acw644/Audio2Tab/notebooks/synthtab_token_filter.json")
 STANDARD_GUITAR_STRING_PITCHS = {
     1: 64,
@@ -51,6 +53,7 @@ STANDARD_GUITAR_STRING_PITCHS = {
     6: 40,
 }
 _DUAL_DTW_NOTE_MATCHER: Any = None
+_THEGLUENOTE_NOTE_MATCHER: Any = None
 
 
 def parse_args() -> argparse.Namespace:
@@ -166,9 +169,18 @@ def parse_args() -> argparse.Namespace:
         help="Maximum duration difference in cumulative wait ticks for duration-aware aligned note matching.",
     )
     parser.add_argument(
-        "--skip_failed_aligned_examples",
-        action="store_true",
-        help="Skip aligned-metric evaluation for chunks where DualDTWNoteMatcher raises instead of falling back.",
+        "--aligned_note_matcher",
+        type=str,
+        choices=("dual_dtw", "thegluenote"),
+        default=DEFAULT_ALIGNED_NOTE_MATCHER,
+        help="Aligned-note matcher to use for aligned note metrics.",
+    )
+    parser.add_argument(
+        "--aligned_failure_policy",
+        type=str,
+        choices=("fallback", "skip"),
+        default=DEFAULT_ALIGNED_FAILURE_POLICY,
+        help="How to handle aligned-note matcher failures: fall back to trivial alignment or skip aligned metrics.",
     )
     parser.add_argument(
         "--dev",
@@ -697,6 +709,30 @@ def get_dual_dtw_note_matcher() -> Any:
     return _DUAL_DTW_NOTE_MATCHER
 
 
+def get_thegluenote_note_matcher() -> Any:
+    global _THEGLUENOTE_NOTE_MATCHER
+    if _THEGLUENOTE_NOTE_MATCHER is None:
+        try:
+            from parangonar.match import TheGlueNoteMatcher
+        except ImportError as exc:
+            raise RuntimeError(
+                "Aligned note metrics with TheGlueNote require parangonar to be installed in the evaluation environment."
+            ) from exc
+        try:
+            _THEGLUENOTE_NOTE_MATCHER = TheGlueNoteMatcher()
+        except Exception as exc:
+            raise RuntimeError(f"Failed to initialize TheGlueNoteMatcher: {exc}") from exc
+    return _THEGLUENOTE_NOTE_MATCHER
+
+
+def get_aligned_note_matcher(aligned_note_matcher: str) -> Any:
+    if aligned_note_matcher == "dual_dtw":
+        return get_dual_dtw_note_matcher()
+    if aligned_note_matcher == "thegluenote":
+        return get_thegluenote_note_matcher()
+    raise ValueError(f"Unsupported aligned note matcher: {aligned_note_matcher}")
+
+
 def build_score_note_array(note_events: Sequence[NoteEvent]) -> np.ndarray:
     fields = [
         ("id", "U64"),
@@ -842,7 +878,8 @@ def compute_aligned_note_detection_metrics(
     references: Sequence[str],
     predictions: Sequence[str],
     aligned_note_duration_tick_tolerance: int,
-    skip_failed_aligned_examples: bool = False,
+    aligned_note_matcher: str = DEFAULT_ALIGNED_NOTE_MATCHER,
+    aligned_failure_policy: str = DEFAULT_ALIGNED_FAILURE_POLICY,
 ) -> Dict[str, float]:
     counts_by_metric: Dict[str, Dict[str, int]] = {
         "aligned_pitch": {"tp": 0, "fp": 0, "fn": 0},
@@ -862,7 +899,7 @@ def compute_aligned_note_detection_metrics(
         "aligned_string_fret_rhythm": [],
     }
 
-    matcher = get_dual_dtw_note_matcher()
+    matcher = get_aligned_note_matcher(aligned_note_matcher)
     aligned_nfx_metric_prefixes = (
         "aligned_nfx_exact",
         "aligned_nfx_type",
@@ -917,7 +954,7 @@ def compute_aligned_note_detection_metrics(
             try:
                 alignment = matcher(score_note_array, performance_note_array)
             except Exception as exc:
-                if skip_failed_aligned_examples:
+                if aligned_failure_policy == "skip":
                     skipped_examples += 1
                     print(
                         "Warning: skipping aligned metrics for example "
@@ -1311,7 +1348,8 @@ def evaluate_checkpoint_on_dataset(
     note_time_tolerance_ms: float,
     note_tick_tolerance: int,
     aligned_note_duration_tick_tolerance: int,
-    skip_failed_aligned_examples: bool,
+    aligned_note_matcher: str,
+    aligned_failure_policy: str,
     ignored_fx_tokens: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     inference_imports, tokenizer, feature_extractor, model, device = load_eval_model_bundle(
@@ -1364,7 +1402,8 @@ def evaluate_checkpoint_on_dataset(
             references=decoded_references,
             predictions=decoded_predictions,
             aligned_note_duration_tick_tolerance=aligned_note_duration_tick_tolerance,
-            skip_failed_aligned_examples=skip_failed_aligned_examples,
+            aligned_note_matcher=aligned_note_matcher,
+            aligned_failure_policy=aligned_failure_policy,
         )
     )
     metrics.update(
@@ -1395,6 +1434,7 @@ def build_result_row(
     checkpoint_resources: Dict[str, Any],
     test_split: str,
     generation_max_length: int,
+    aligned_note_matcher: str,
     result: Dict[str, Any],
 ) -> Dict[str, Any]:
     manifest_path = manifest_resources["manifest_path"]
@@ -1411,6 +1451,7 @@ def build_result_row(
         "num_examples": result["num_examples"],
         "device": result["device"],
         "generation_max_length": generation_max_length,
+        "alignment_method": aligned_note_matcher,
         "chunking_policy": "full_song_note_aligned",
         "elapsed_seconds": round(float(result["elapsed_seconds"]), 4),
     }
@@ -1502,7 +1543,8 @@ def main() -> None:
                 note_time_tolerance_ms=args.note_time_tolerance_ms,
                 note_tick_tolerance=args.note_tick_tolerance,
                 aligned_note_duration_tick_tolerance=args.aligned_note_duration_tick_tolerance,
-                skip_failed_aligned_examples=args.skip_failed_aligned_examples,
+                aligned_note_matcher=args.aligned_note_matcher,
+                aligned_failure_policy=args.aligned_failure_policy,
                 ignored_fx_tokens=ignored_fx_tokens if manifest_uses_fx_filter else None,
             )
             aggregate_rows.append(
@@ -1511,6 +1553,7 @@ def main() -> None:
                     checkpoint_resources=checkpoint_resource,
                     test_split=args.test_split,
                     generation_max_length=args.generation_max_length,
+                    aligned_note_matcher=args.aligned_note_matcher,
                     result=result,
                 )
             )
