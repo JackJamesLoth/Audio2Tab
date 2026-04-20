@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Audio2Tab Examples</title>
+    <meta
+      name="description"
+      content="Audio and tablature examples for Audio2Tab: End-to-End Automatic Guitar Tablature Transcription."
+    >
+    <link rel="stylesheet" href="styles.css">
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="header-inner">
+        <h1>Audio2Tab: End-to-End Automatic Guitar Tablature Transcription</h1>
+        <p class="intro">
+          Given an audio file of up to 30 seconds, Audio2Tab transcribes the audio and outputs a .gp5 file containing a tablature transcription, which can then be opened using common guitar tablature software such as Guitar Pro and TuxGuitar.
+        </p>
+      </div>
+    </header>
+
+    <main class="page-shell">
+      <section class="abstract-section" aria-labelledby="abstract-heading">
+        <div class="section-heading">
+          <h2 id="abstract-heading">Abstract</h2>
+        </div>
+        <div class="abstract-body">
+          <p>
+            Guitar tablatures are a popular notation format, as they indicate precisely where to play the note on the instrument, as well as expressive techniques. We present Audio2Tab, a model and novel methodology for the task of automatic guitar tablature transcription (AGTT). We approach the task as a sequence modelling problem, predicting a sequence of tokens representing a guitar tablature given an audio recording of a guitar performance. Our model can predict both string/fret and expressive playing techniques. The predicted tokens can also be easily decoded into a tablature score and viewed using common guitar tablature software such as GuitarPro. We use Whisper, a pretrained open-source speech-to-text model, and fine-tune it in two stages, first on a large amount of synthetic data and then a smaller amount of high quality real guitar recordings. We report note-aligned F1-scores of 80.82 for pitch prediction, 61.91 for string/fret and 31.65 for expressive techniques. Finally, we reflect on the merits and flaws of Audio2Tab, and hypothesize that most of the shortcomings are related to the lack of real data in both audio and tablature format. We hope this paper provides a useful baseline for other researchers and a tool for guitarists and transcribers.
+          </p>
+        </div>
+      </section>
+
+      <section class="examples-section" aria-labelledby="examples-heading">
+        <div class="section-heading">
+          <h2 id="examples-heading">Examples</h2>
+        </div>
+        <p class="examples-note">
+          All examples use the Audio2Tab-SG model and are taken from the test set of GOAT.
+        </p>
+        <div id="examples" class="examples-grid"></div>
+      </section>
+    </main>
+
+    <template id="example-template">
+      <article class="example-card">
+        <div class="example-header">
+          <div>
+            <h3 class="example-title"></h3>
+          </div>
+          <div class="example-links" aria-label="Example downloads">
+            <a class="audio-link" href="">WAV</a>
+            <a class="tab-link" href="">GP5</a>
+          </div>
+        </div>
+
+        <div class="audio-panel">
+          <label class="panel-label">Source audio</label>
+          <audio class="audio-player" controls preload="metadata"></audio>
+        </div>
+
+        <div class="tab-panel">
+          <div class="tab-toolbar">
+            <div class="tab-status" role="status">Loading tablature...</div>
+            <div class="tab-controls" aria-label="Tab playback controls">
+              <button class="icon-button tab-stop" type="button" disabled aria-label="Stop tab playback">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M7 7h10v10H7z"></path>
+                </svg>
+              </button>
+              <button class="icon-button tab-play" type="button" disabled aria-label="Play tab playback">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M8 5v14l11-7z"></path>
+                </svg>
+              </button>
+              <span class="tab-time">00:00 / 00:00</span>
+            </div>
+          </div>
+          <div class="tab-viewport">
+            <div class="tab-render"></div>
+          </div>
+        </div>
+      </article>
+    </template>
+
+    <script type="module" src="script.js"></script>
+  </body>
+</html>
