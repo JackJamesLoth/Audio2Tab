@@ -43,6 +43,7 @@ DEFAULT_NOTE_TICK_TOLERANCE = 96
 DEFAULT_ALIGNED_NOTE_DURATION_TICK_TOLERANCE = 96
 DEFAULT_ALIGNED_NOTE_MATCHER = "dual_dtw"
 DEFAULT_ALIGNED_FAILURE_POLICY = "fallback"
+TICKS_PER_QUARTER_NOTE = 960.0
 DEFAULT_FX_IGNORE_TOKEN_LIST_PATH = Path("/data/home/acw644/Audio2Tab/notebooks/synthtab_token_filter.json")
 STANDARD_GUITAR_STRING_PITCHS = {
     1: 64,
@@ -739,6 +740,8 @@ def build_score_note_array(note_events: Sequence[NoteEvent]) -> np.ndarray:
         ("pitch", "i4"),
         ("onset_beat", "f4"),
         ("duration_beat", "f4"),
+        ("onset_quarter", "f4"),
+        ("duration_quarter", "f4"),
         ("is_grace", "?"),
     ]
     return np.array(
@@ -746,8 +749,10 @@ def build_score_note_array(note_events: Sequence[NoteEvent]) -> np.ndarray:
             (
                 f"ref_{index}",
                 event.pitch_value,
-                float(event.onset_ticks),
-                float(event.duration_ticks),
+                float(event.onset_ticks) / TICKS_PER_QUARTER_NOTE,
+                float(event.duration_ticks) / TICKS_PER_QUARTER_NOTE,
+                float(event.onset_ticks) / TICKS_PER_QUARTER_NOTE,
+                float(event.duration_ticks) / TICKS_PER_QUARTER_NOTE,
                 False,
             )
             for index, event in enumerate(note_events)
@@ -768,8 +773,8 @@ def build_performance_note_array(note_events: Sequence[NoteEvent]) -> np.ndarray
             (
                 f"pred_{index}",
                 event.pitch_value,
-                float(event.onset_ticks),
-                float(event.duration_ticks),
+                float(event.onset_seconds),
+                float(event.duration_seconds),
             )
             for index, event in enumerate(note_events)
         ],
