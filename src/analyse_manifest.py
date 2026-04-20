@@ -72,6 +72,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Print per-row errors while processing the manifest.",
     )
+    parser.add_argument(
+        "--debug_audio",
+        action="store_true",
+        help="Print audio backend availability and the first few successful duration backends.",
+    )
     return parser.parse_args()
 
 
@@ -412,39 +417,116 @@ def normalize_dadagp_song(record: Dict[str, str], dadagp_class: Optional[Any]) -
     )
 
 
-def load_audio_duration_seconds(audio_path: Path) -> float:
+def validate_audio_duration_values(audio_path: Path, sample_rate: int, num_frames: int) -> float:
+    if sample_rate <= 0:
+        raise ValueError(f"Invalid sample rate for audio file '{audio_path}'")
+    if num_frames < 0:
+        raise ValueError(f"Invalid frame count for audio file '{audio_path}'")
+    return num_frames / float(sample_rate)
+
+
+def load_flac_duration_seconds(audio_path: Path) -> float:
+    with audio_path.open("rb") as handle:
+        if handle.read(4) != b"fLaC":
+            raise ValueError("file does not start with FLAC marker")
+
+        while True:
+            header = handle.read(4)
+            if len(header) != 4:
+                raise ValueError("FLAC STREAMINFO block not found")
+
+            block_type = header[0] & 0x7F
+            is_last_block = bool(header[0] & 0x80)
+            block_length = int.from_bytes(header[1:4], "big")
+            block_data = handle.read(block_length)
+            if len(block_data) != block_length:
+                raise ValueError("Unexpected end of FLAC metadata block")
+
+            if block_type == 0:
+                if block_length < 34:
+                    raise ValueError(f"Invalid FLAC STREAMINFO block length: {block_length}")
+                packed_streaminfo = int.from_bytes(block_data[10:18], "big")
+                sample_rate = packed_streaminfo >> 44
+                total_samples = packed_streaminfo & ((1 << 36) - 1)
+                return validate_audio_duration_values(audio_path, sample_rate, total_samples)
+
+            if is_last_block:
+                raise ValueError("FLAC STREAMINFO block not found")
+
+
+def load_wave_duration_seconds(audio_path: Path) -> float:
+    with wave.open(str(audio_path), "rb") as handle:
+        return validate_audio_duration_values(audio_path, handle.getframerate(), handle.getnframes())
+
+
+def load_torchaudio_duration_seconds(audio_path: Path) -> float:
+    import torchaudio
+
+    info_fn = getattr(torchaudio, "info", None)
+    if info_fn is None:
+        raise AttributeError("module 'torchaudio' has no attribute 'info'")
+    info = info_fn(str(audio_path))
+    return validate_audio_duration_values(audio_path, int(info.sample_rate), int(info.num_frames))
+
+
+def load_soundfile_duration_seconds(audio_path: Path) -> float:
+    import soundfile
+
+    info = soundfile.info(str(audio_path))
+    return validate_audio_duration_values(audio_path, int(info.samplerate), int(info.frames))
+
+
+def load_librosa_duration_seconds(audio_path: Path) -> float:
+    import librosa
+
+    get_duration = getattr(librosa, "get_duration", None)
+    if get_duration is None:
+        raise AttributeError("module 'librosa' has no attribute 'get_duration'")
+    try:
+        duration = float(get_duration(path=str(audio_path)))
+    except TypeError:
+        duration = float(get_duration(filename=str(audio_path)))
+    if duration < 0:
+        raise ValueError(f"Invalid duration for audio file '{audio_path}'")
+    return duration
+
+
+def load_audio_duration_seconds_with_backend(audio_path: Path) -> Tuple[float, str]:
     if not audio_path.exists():
         raise FileNotFoundError(f"Audio path does not exist: '{audio_path}'")
 
-    torchaudio_error: Optional[Exception] = None
-    try:
-        import torchaudio
+    suffix = audio_path.suffix.lower()
+    backend_attempts = []
+    if suffix == ".flac":
+        backend_attempts.append(("flac_streaminfo", load_flac_duration_seconds))
+    if suffix in {".wav", ".wave"}:
+        backend_attempts.append(("wave", load_wave_duration_seconds))
 
-        info = torchaudio.info(str(audio_path))
-        sample_rate = int(info.sample_rate)
-        num_frames = int(info.num_frames)
-        if sample_rate <= 0:
-            raise ValueError(f"Invalid sample rate for audio file '{audio_path}'")
-        if num_frames < 0:
-            raise ValueError(f"Invalid frame count for audio file '{audio_path}'")
-        return num_frames / float(sample_rate)
-    except Exception as exc:
-        torchaudio_error = exc
-
-    wave_error: Optional[Exception] = None
-    try:
-        with wave.open(str(audio_path), "rb") as handle:
-            frame_rate = handle.getframerate()
-            if frame_rate <= 0:
-                raise ValueError(f"Invalid sample rate for audio file '{audio_path}'")
-            return handle.getnframes() / float(frame_rate)
-    except Exception as exc:
-        wave_error = exc
-
-    raise RuntimeError(
-        f"Could not read audio duration for '{audio_path}'; "
-        f"torchaudio error: {torchaudio_error}; wave error: {wave_error}"
+    backend_attempts.extend(
+        [
+            ("torchaudio.info", load_torchaudio_duration_seconds),
+            ("soundfile.info", load_soundfile_duration_seconds),
+            ("librosa.get_duration", load_librosa_duration_seconds),
+        ]
     )
+    if suffix not in {".wav", ".wave"}:
+        backend_attempts.append(("wave", load_wave_duration_seconds))
+    if suffix != ".flac":
+        backend_attempts.append(("flac_streaminfo", load_flac_duration_seconds))
+
+    errors: List[str] = []
+    for backend_name, backend_fn in backend_attempts:
+        try:
+            return backend_fn(audio_path), backend_name
+        except Exception as exc:
+            errors.append(f"{backend_name} error: {exc}")
+
+    raise RuntimeError(f"Could not read audio duration for '{audio_path}'; " + "; ".join(errors))
+
+
+def load_audio_duration_seconds(audio_path: Path) -> float:
+    duration_seconds, _ = load_audio_duration_seconds_with_backend(audio_path)
+    return duration_seconds
 
 
 def count_effect_tokens(tokens: Sequence[str]) -> Counter:
@@ -563,6 +645,28 @@ def format_top_tokens(counter: Counter, top_k: int) -> str:
     return ", ".join(f"{token}={count}" for token, count in counter.most_common(max(top_k, 0))) or "<none>"
 
 
+def describe_optional_module(module_name: str, attributes: Sequence[str] = ()) -> str:
+    try:
+        module = __import__(module_name)
+    except Exception as exc:
+        return f"{module_name}: unavailable ({exc})"
+
+    version = getattr(module, "__version__", "<unknown version>")
+    attribute_flags = ", ".join(f"has_{attribute}={hasattr(module, attribute)}" for attribute in attributes)
+    suffix = f", {attribute_flags}" if attribute_flags else ""
+    return f"{module_name}: available version={version}{suffix}"
+
+
+def print_audio_debug_info() -> None:
+    print("[audio debug]")
+    print(f"  python_executable: {sys.executable}")
+    print(f"  torchaudio: {describe_optional_module('torchaudio', ('info', 'load'))}")
+    print(f"  soundfile: {describe_optional_module('soundfile', ('info',))}")
+    print(f"  librosa: {describe_optional_module('librosa', ('get_duration', 'load'))}")
+    print("  builtins: flac_streaminfo=True, wave=True")
+    print("")
+
+
 def make_empty_split_stats() -> Dict[str, Any]:
     return {
         "rows_total": 0,
@@ -579,9 +683,11 @@ def process_manifest(
     rows: Sequence[Dict[str, str]],
     dadagp_class: Optional[Any],
     verbose: bool,
+    debug_audio: bool,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
     per_file_rows: List[Dict[str, Any]] = []
     split_stats: Dict[str, Dict[str, Any]] = defaultdict(make_empty_split_stats)
+    debug_audio_success_prints = 0
 
     for row in rows:
         split = row["split"]
@@ -608,7 +714,7 @@ def process_manifest(
         try:
             song = normalize_dadagp_song(row, dadagp_class)
             audio_path = Path(row["audio_path"]).expanduser().resolve()
-            audio_seconds = load_audio_duration_seconds(audio_path)
+            audio_seconds, audio_backend = load_audio_duration_seconds_with_backend(audio_path)
             symbolic_seconds = song.total_duration_seconds
             note_counts = count_note_tokens(song.full_tokens_for_vocab)
             effect_counts = count_effect_tokens(song.full_tokens_for_vocab)
@@ -633,6 +739,12 @@ def process_manifest(
             stats["symbolic_seconds_total"] += symbolic_seconds
             stats["note_counts"].update(note_counts)
             stats["effect_counts"].update(effect_counts)
+            if (debug_audio or verbose) and debug_audio_success_prints < 5:
+                print(
+                    f"Audio duration backend sample_id={row.get('sample_id', '<unknown>')}: "
+                    f"{audio_backend} ({audio_seconds:.6f}s)"
+                )
+                debug_audio_success_prints += 1
         except Exception as exc:
             record["status"] = "error"
             record["error_message"] = str(exc)
@@ -666,7 +778,15 @@ def main() -> None:
     needs_dadagp = any(Path(row["tab_path"]).suffix.lower() != ".txt" for row in rows)
     dadagp_class = load_dadagp_class() if needs_dadagp else None
 
-    per_file_rows, split_stats = process_manifest(rows=rows, dadagp_class=dadagp_class, verbose=args.verbose)
+    if args.debug_audio:
+        print_audio_debug_info()
+
+    per_file_rows, split_stats = process_manifest(
+        rows=rows,
+        dadagp_class=dadagp_class,
+        verbose=args.verbose,
+        debug_audio=args.debug_audio,
+    )
     success_count = sum(1 for row in per_file_rows if row["status"] == "ok")
     failure_count = len(per_file_rows) - success_count
 

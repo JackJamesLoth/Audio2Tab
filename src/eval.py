@@ -1,5 +1,6 @@
 import argparse
 import csv
+import json
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -8,7 +9,13 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from infer import lazy_import_inference_modules, resolve_device
+from infer import (
+    build_decode_ready_chunk_text,
+    lazy_import_inference_modules,
+    resolve_device,
+    sanitize_filename_component,
+    try_decode_chunk_to_gp5,
+)
 from train import (
     compute_token_accuracy,
     compute_word_error_rate,
@@ -27,6 +34,7 @@ from train import (
     progress_iterable,
     read_manifest_csv,
     ticks_per_second,
+    write_wave_file,
 )
 
 
@@ -90,6 +98,15 @@ def parse_args() -> argparse.Namespace:
         type=str,
         required=True,
         help="Aggregate results CSV to write. One row per checkpoint x manifest pair.",
+    )
+    parser.add_argument(
+        "--export_examples_dir",
+        type=str,
+        default=None,
+        help=(
+            "Optional root directory for exporting evaluated examples as WAV chunks plus predicted GP5 files. "
+            "Artifacts are grouped by checkpoint, manifest, sample_id, and chunk index."
+        ),
     )
     parser.add_argument(
         "--test_split",
@@ -1306,6 +1323,7 @@ def build_eval_metrics(references: Sequence[str], predictions: Sequence[str]) ->
 class EvalDataCollator:
     processor_feature_extractor: Any
     target_sample_rate: int
+    include_example_metadata: bool = False
 
     def __call__(self, features: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         audio_arrays = [feature["audio_array"] for feature in features]
@@ -1317,7 +1335,110 @@ class EvalDataCollator:
         )
         batch["texts"] = [feature["text"] for feature in features]
         batch["sample_ids"] = [feature["sample_id"] for feature in features]
+        if self.include_example_metadata:
+            batch["example_metadata"] = [
+                {
+                    "text": feature["text"],
+                    "tokens": list(feature["tokens"]),
+                    "audio_array": feature["audio_array"],
+                    "sample_id": feature["sample_id"],
+                    "dataset_name": feature["dataset_name"],
+                    "audio_path": feature["audio_path"],
+                    "tab_path": feature["tab_path"],
+                    "start_time": feature["start_time"],
+                    "end_time": feature["end_time"],
+                    "audio_start_time": feature["audio_start_time"],
+                    "audio_end_time": feature["audio_end_time"],
+                }
+                for feature in features
+            ]
         return batch
+
+
+def resolve_export_directory_name(primary_value: str, fallback_value: str) -> str:
+    return sanitize_filename_component(primary_value or fallback_value)
+
+
+def format_chunk_directory_name(example_index: int, metadata: Dict[str, Any]) -> str:
+    start_time = float(metadata["audio_start_time"])
+    end_time = float(metadata["audio_end_time"])
+    return sanitize_filename_component(f"{example_index:06d}_{start_time:.3f}-{end_time:.3f}")
+
+
+def make_json_serializable(value: Any) -> Any:
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(key): make_json_serializable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [make_json_serializable(item) for item in value]
+    return value
+
+
+def export_evaluation_example(
+    example_dir: Path,
+    example_index: int,
+    metadata: Dict[str, Any],
+    prediction_text: str,
+    checkpoint_resources: Dict[str, Any],
+    manifest_resources: Dict[str, Any],
+    target_sample_rate: int,
+    generation_max_length: int,
+) -> Dict[str, Any]:
+    example_dir.mkdir(parents=True, exist_ok=True)
+
+    audio_output_path = example_dir / "audio.wav"
+    gp5_output_path = example_dir / "prediction.gp5"
+    metadata_output_path = example_dir / "metadata.json"
+
+    write_wave_file(audio_output_path, metadata["audio_array"], target_sample_rate)
+
+    prediction_tokens = [token for token in prediction_text.split() if token]
+    gp5_decode_error = None
+    gp5_file = None
+    try:
+        decode_text = build_decode_ready_chunk_text(prediction_tokens)
+        gp5_decode_error = try_decode_chunk_to_gp5(decode_text, gp5_output_path)
+        if gp5_decode_error is None:
+            gp5_file = str(gp5_output_path)
+    except Exception as exc:
+        gp5_decode_error = str(exc)
+
+    manifest_path = manifest_resources["manifest_path"]
+    checkpoint_path = checkpoint_resources["checkpoint_path"]
+    exported_metadata = {
+        "index": example_index,
+        "sample_id": metadata["sample_id"],
+        "dataset_name": metadata["dataset_name"],
+        "manifest_csv": str(manifest_path),
+        "manifest_name": manifest_path.name,
+        "manifest_id": manifest_resources["manifest_id"],
+        "checkpoint_path": str(checkpoint_path),
+        "checkpoint_name": checkpoint_path.name,
+        "checkpoint_id": checkpoint_resources["checkpoint_id"],
+        "tokenizer_dir": str(checkpoint_resources["tokenizer_dir"]),
+        "feature_extractor_dir": str(checkpoint_resources["feature_extractor_dir"]),
+        "target_sample_rate": target_sample_rate,
+        "generation_max_length": generation_max_length,
+        "tab_path": metadata["tab_path"],
+        "audio_path": metadata["audio_path"],
+        "start_time": metadata["start_time"],
+        "end_time": metadata["end_time"],
+        "audio_start_time": metadata["audio_start_time"],
+        "audio_end_time": metadata["audio_end_time"],
+        "reference_text": metadata["text"],
+        "reference_tokens": metadata["tokens"],
+        "predicted_text": prediction_text,
+        "predicted_tokens": prediction_tokens,
+        "audio_file": str(audio_output_path),
+        "gp5_file": gp5_file,
+        "gp5_decode_error": gp5_decode_error,
+    }
+    exported_metadata = make_json_serializable(exported_metadata)
+    metadata_output_path.write_text(json.dumps(exported_metadata, indent=2), encoding="utf-8")
+    return exported_metadata
 
 
 def load_eval_model_bundle(
@@ -1341,9 +1462,8 @@ def load_eval_model_bundle(
 
 
 def evaluate_checkpoint_on_dataset(
-    checkpoint_path: Path,
-    tokenizer_dir: Path,
-    feature_extractor_dir: Path,
+    checkpoint_resources: Dict[str, Any],
+    manifest_resources: Dict[str, Any],
     dataset: DadaGPChunkDataset,
     target_sample_rate: int,
     generation_max_length: int,
@@ -1356,11 +1476,13 @@ def evaluate_checkpoint_on_dataset(
     aligned_note_matcher: str,
     aligned_failure_policy: str,
     ignored_fx_tokens: Optional[Sequence[str]] = None,
+    export_examples_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
+    checkpoint_path = checkpoint_resources["checkpoint_path"]
     inference_imports, tokenizer, feature_extractor, model, device = load_eval_model_bundle(
         checkpoint_path=checkpoint_path,
-        tokenizer_dir=tokenizer_dir,
-        feature_extractor_dir=feature_extractor_dir,
+        tokenizer_dir=checkpoint_resources["tokenizer_dir"],
+        feature_extractor_dir=checkpoint_resources["feature_extractor_dir"],
         generation_max_length=generation_max_length,
         device_arg=device_arg,
     )
@@ -1373,11 +1495,23 @@ def evaluate_checkpoint_on_dataset(
         collate_fn=EvalDataCollator(
             processor_feature_extractor=feature_extractor,
             target_sample_rate=target_sample_rate,
+            include_example_metadata=export_examples_dir is not None,
         ),
     )
 
     decoded_predictions: List[str] = []
     decoded_references: List[str] = []
+    exported_examples: List[Dict[str, Any]] = []
+    manifest_export_dir = None
+    if export_examples_dir is not None:
+        checkpoint_dir_name = resolve_export_directory_name(
+            checkpoint_resources["checkpoint_id"], checkpoint_path.name
+        )
+        manifest_path = manifest_resources["manifest_path"]
+        manifest_dir_name = resolve_export_directory_name(manifest_resources["manifest_id"], manifest_path.stem)
+        manifest_export_dir = export_examples_dir / checkpoint_dir_name / manifest_dir_name
+        manifest_export_dir.mkdir(parents=True, exist_ok=True)
+
     started_at = time.time()
 
     for batch in progress_iterable(
@@ -1389,10 +1523,36 @@ def evaluate_checkpoint_on_dataset(
         with torch_module.no_grad():
             generated_ids = model.generate(input_features=input_features, max_length=generation_max_length)
         prediction_texts = [text.strip() for text in decode_predictions(generated_ids.cpu().tolist(), tokenizer)]
+        batch_start_index = len(decoded_predictions)
+        if manifest_export_dir is not None:
+            for batch_offset, (prediction_text, metadata) in enumerate(
+                zip(prediction_texts, batch["example_metadata"])
+            ):
+                example_index = batch_start_index + batch_offset
+                sample_dir_name = sanitize_filename_component(str(metadata["sample_id"]))
+                chunk_dir_name = format_chunk_directory_name(example_index, metadata)
+                example_dir = manifest_export_dir / sample_dir_name / chunk_dir_name
+                exported_examples.append(
+                    export_evaluation_example(
+                        example_dir=example_dir,
+                        example_index=example_index,
+                        metadata=metadata,
+                        prediction_text=prediction_text,
+                        checkpoint_resources=checkpoint_resources,
+                        manifest_resources=manifest_resources,
+                        target_sample_rate=target_sample_rate,
+                        generation_max_length=generation_max_length,
+                    )
+                )
         decoded_predictions.extend(prediction_texts)
         decoded_references.extend(batch["texts"])
 
     elapsed_seconds = time.time() - started_at
+
+    if manifest_export_dir is not None:
+        summary_path = manifest_export_dir / "summary.json"
+        summary_path.write_text(json.dumps(exported_examples, indent=2), encoding="utf-8")
+
     metrics = build_eval_metrics(decoded_references, decoded_predictions)
     metrics.update(
         compute_note_detection_metrics(
@@ -1511,6 +1671,7 @@ def main() -> None:
     ignored_fx_tokens = load_ignored_fx_tokens(fx_ignore_token_list_path) if fx_filter_manifest_names else []
 
     output_csv = Path(args.output_csv).expanduser().resolve()
+    export_examples_dir = Path(args.export_examples_dir).expanduser().resolve() if args.export_examples_dir else None
     aggregate_rows: List[Dict[str, Any]] = []
 
     for checkpoint_resource in checkpoint_resources:
@@ -1536,9 +1697,8 @@ def main() -> None:
                 eval_hop_seconds=args.max_audio_seconds,
             )
             result = evaluate_checkpoint_on_dataset(
-                checkpoint_path=checkpoint_resource["checkpoint_path"],
-                tokenizer_dir=checkpoint_resource["tokenizer_dir"],
-                feature_extractor_dir=checkpoint_resource["feature_extractor_dir"],
+                checkpoint_resources=checkpoint_resource,
+                manifest_resources=manifest_resource,
                 dataset=dataset,
                 target_sample_rate=args.target_sample_rate,
                 generation_max_length=args.generation_max_length,
@@ -1551,6 +1711,7 @@ def main() -> None:
                 aligned_note_matcher=args.aligned_note_matcher,
                 aligned_failure_policy=args.aligned_failure_policy,
                 ignored_fx_tokens=ignored_fx_tokens if manifest_uses_fx_filter else None,
+                export_examples_dir=export_examples_dir,
             )
             aggregate_rows.append(
                 build_result_row(
