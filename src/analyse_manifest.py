@@ -415,11 +415,36 @@ def normalize_dadagp_song(record: Dict[str, str], dadagp_class: Optional[Any]) -
 def load_audio_duration_seconds(audio_path: Path) -> float:
     if not audio_path.exists():
         raise FileNotFoundError(f"Audio path does not exist: '{audio_path}'")
-    with wave.open(str(audio_path), "rb") as handle:
-        frame_rate = handle.getframerate()
-        if frame_rate <= 0:
+
+    torchaudio_error: Optional[Exception] = None
+    try:
+        import torchaudio
+
+        info = torchaudio.info(str(audio_path))
+        sample_rate = int(info.sample_rate)
+        num_frames = int(info.num_frames)
+        if sample_rate <= 0:
             raise ValueError(f"Invalid sample rate for audio file '{audio_path}'")
-        return handle.getnframes() / float(frame_rate)
+        if num_frames < 0:
+            raise ValueError(f"Invalid frame count for audio file '{audio_path}'")
+        return num_frames / float(sample_rate)
+    except Exception as exc:
+        torchaudio_error = exc
+
+    wave_error: Optional[Exception] = None
+    try:
+        with wave.open(str(audio_path), "rb") as handle:
+            frame_rate = handle.getframerate()
+            if frame_rate <= 0:
+                raise ValueError(f"Invalid sample rate for audio file '{audio_path}'")
+            return handle.getnframes() / float(frame_rate)
+    except Exception as exc:
+        wave_error = exc
+
+    raise RuntimeError(
+        f"Could not read audio duration for '{audio_path}'; "
+        f"torchaudio error: {torchaudio_error}; wave error: {wave_error}"
+    )
 
 
 def count_effect_tokens(tokens: Sequence[str]) -> Counter:
