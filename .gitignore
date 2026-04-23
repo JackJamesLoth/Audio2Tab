@@ -29,3 +29,4 @@ notebooks/alltokens.json
 notebooks/analyse_results.ipynb
 notebooks/audio_setup.ipynb
 notebooks/check_goat_split.ipynb
+old_csvs/
