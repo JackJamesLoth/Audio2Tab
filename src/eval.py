@@ -231,6 +231,15 @@ def parse_args() -> argparse.Namespace:
             "Matches manifest_id first, then manifest filename, then full manifest path."
         ),
     )
+    parser.add_argument(
+        "--shift_audio_manifest_names",
+        nargs="*",
+        default=None,
+        help=(
+            "Optional manifest selectors that should use shifted audio during evaluation. "
+            "Matches manifest_id first, then manifest filename, then full manifest path."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -313,6 +322,7 @@ def build_eval_dataset(
     dev: bool,
     dev_max_files: int,
     eval_hop_seconds: float,
+    shift_audio: bool,
 ) -> DadaGPChunkDataset:
     rows = read_manifest_csv(manifest_path)
     test_rows = [row for row in rows if row.get("split") == test_split]
@@ -330,7 +340,7 @@ def build_eval_dataset(
         is_train=False,
         eval_hop_seconds=eval_hop_seconds,
         eval_schedule_mode="full_coverage",
-        shift_audio=False,
+        shift_audio=shift_audio,
         verbose=verbose,
         valid_token_set=valid_token_set,
     )
@@ -1224,7 +1234,7 @@ def load_ignored_fx_tokens(ignore_token_list_path: Optional[Path]) -> List[str]:
     return ignored_tokens
 
 
-def manifest_matches_fx_filter(manifest_resource: Dict[str, Any], selectors: Sequence[str]) -> bool:
+def manifest_matches_selectors(manifest_resource: Dict[str, Any], selectors: Sequence[str]) -> bool:
     if not selectors:
         return False
 
@@ -1600,6 +1610,7 @@ def build_result_row(
     test_split: str,
     generation_max_length: int,
     aligned_note_matcher: str,
+    shift_audio: bool,
     result: Dict[str, Any],
 ) -> Dict[str, Any]:
     manifest_path = manifest_resources["manifest_path"]
@@ -1617,6 +1628,7 @@ def build_result_row(
         "device": result["device"],
         "generation_max_length": generation_max_length,
         "alignment_method": aligned_note_matcher,
+        "shift_audio": shift_audio,
         "chunking_policy": "full_song_note_aligned",
         "elapsed_seconds": round(float(result["elapsed_seconds"]), 4),
     }
@@ -1665,6 +1677,7 @@ def main() -> None:
         feature_extractor_dirs=feature_extractor_dirs,
     )
     fx_filter_manifest_names = list(args.fx_filter_manifest_names or [])
+    shift_audio_manifest_names = list(args.shift_audio_manifest_names or [])
     fx_ignore_token_list_path = (
         Path(args.fx_ignore_token_list_path).expanduser().resolve() if args.fx_ignore_token_list_path else None
     )
@@ -1678,10 +1691,12 @@ def main() -> None:
         tokenizer = inference_imports["PreTrainedTokenizerFast"].from_pretrained(str(checkpoint_resource["tokenizer_dir"]))
         for manifest_resource in manifest_resources:
             manifest_path = manifest_resource["manifest_path"]
-            manifest_uses_fx_filter = manifest_matches_fx_filter(manifest_resource, fx_filter_manifest_names)
+            manifest_uses_fx_filter = manifest_matches_selectors(manifest_resource, fx_filter_manifest_names)
+            manifest_uses_shift_audio = manifest_matches_selectors(manifest_resource, shift_audio_manifest_names)
             print(
                 f"Evaluating checkpoint '{checkpoint_resource['checkpoint_path']}' "
-                f"on manifest '{manifest_path}' split '{args.test_split}'"
+                f"on manifest '{manifest_path}' split '{args.test_split}' "
+                f"(shift_audio={manifest_uses_shift_audio})"
             )
             dataset = build_eval_dataset(
                 manifest_path=manifest_path,
@@ -1695,6 +1710,7 @@ def main() -> None:
                 dev=args.dev,
                 dev_max_files=args.dev_max_files,
                 eval_hop_seconds=args.max_audio_seconds,
+                shift_audio=manifest_uses_shift_audio,
             )
             result = evaluate_checkpoint_on_dataset(
                 checkpoint_resources=checkpoint_resource,
@@ -1720,6 +1736,7 @@ def main() -> None:
                     test_split=args.test_split,
                     generation_max_length=args.generation_max_length,
                     aligned_note_matcher=args.aligned_note_matcher,
+                    shift_audio=manifest_uses_shift_audio,
                     result=result,
                 )
             )

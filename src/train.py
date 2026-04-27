@@ -80,6 +80,14 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_MODEL_NAME,
         help="Base Whisper model or local checkpoint directory.",
     )
+    parser.add_argument(
+        "--init_model_from_scratch",
+        action="store_true",
+        help=(
+            "Initialize a randomly weighted Whisper model from the config at --model_name_or_path "
+            "instead of loading pretrained checkpoint weights."
+        ),
+    )
     parser.add_argument("--output_dir", type=str, required=True, help="Directory to save checkpoints and artifacts.")
     parser.add_argument(
         "--tokenizer_dir",
@@ -268,6 +276,7 @@ def lazy_import_training_modules():
             Seq2SeqTrainer,
             Seq2SeqTrainingArguments,
             TrainerCallback,
+            WhisperConfig,
             WhisperFeatureExtractor,
             WhisperForConditionalGeneration,
         )
@@ -289,6 +298,7 @@ def lazy_import_training_modules():
         "Seq2SeqTrainer": Seq2SeqTrainer,
         "Seq2SeqTrainingArguments": Seq2SeqTrainingArguments,
         "TrainerCallback": TrainerCallback,
+        "WhisperConfig": WhisperConfig,
         "WhisperFeatureExtractor": WhisperFeatureExtractor,
         "WhisperForConditionalGeneration": WhisperForConditionalGeneration,
     }
@@ -2578,6 +2588,8 @@ def save_run_metadata(
         "dev": args.dev,
         "dev_max_files": args.dev_max_files,
         "model_name_or_path": args.model_name_or_path,
+        "init_model_from_scratch": args.init_model_from_scratch,
+        "model_initialization": "random_config" if args.init_model_from_scratch else "pretrained_checkpoint",
         "token_list_path": args.token_list_path,
         "ignore_token_list_path": args.ignore_token_list_path,
         "num_ignored_training_tokens": len(ignored_training_tokens),
@@ -2767,7 +2779,11 @@ def execute_training_run(
     feature_extractor.save_pretrained(str(output_dir / "feature_extractor"))
 
     print("Getting model...")
-    model = imports["WhisperForConditionalGeneration"].from_pretrained(args.model_name_or_path)
+    if args.init_model_from_scratch:
+        model_config = imports["WhisperConfig"].from_pretrained(args.model_name_or_path)
+        model = imports["WhisperForConditionalGeneration"](model_config)
+    else:
+        model = imports["WhisperForConditionalGeneration"].from_pretrained(args.model_name_or_path)
     model.resize_token_embeddings(len(tokenizer))
     configure_custom_tokenizer_generation(model, tokenizer, args.generation_max_length)
     validate_eval_generation_safety(model, len(tokenizer))
