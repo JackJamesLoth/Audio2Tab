@@ -240,6 +240,24 @@ def parse_args() -> argparse.Namespace:
             "Matches manifest_id first, then manifest filename, then full manifest path."
         ),
     )
+    parser.add_argument(
+        "--fret_prior_json",
+        type=str,
+        default=None,
+        help=(
+            "Optional fret-prior JSON from scripts/calculate_fret_prior.py. "
+            "When provided, predicted note tokens are rewritten to the argmax prior token for their pitch "
+            "before note F1 metrics are computed."
+        ),
+    )
+    parser.add_argument(
+        "--fallback_fret_prior_json",
+        type=str,
+        default=None,
+        help=(
+            "Optional fallback fret-prior JSON used only when --fret_prior_json does not contain a note pitch."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -371,6 +389,74 @@ def compute_note_pitch(string_value: int, fret_value: int) -> int:
     if string_value not in STANDARD_GUITAR_STRING_PITCHS:
         raise ValueError(f"Unsupported string number for pitch calculation: {string_value}")
     return STANDARD_GUITAR_STRING_PITCHS[string_value] + fret_value
+
+
+def load_fret_prior_argmax(path: Path) -> Dict[int, str]:
+    with path.open("r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+
+    argmax_prior = payload.get("argmax_prior")
+    if not isinstance(argmax_prior, dict):
+        raise ValueError(f"Fret prior JSON '{path}' must contain an object field named 'argmax_prior'.")
+
+    prior_by_pitch: Dict[int, str] = {}
+    for raw_pitch, token in argmax_prior.items():
+        try:
+            pitch_value = int(raw_pitch)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Malformed pitch key in fret prior '{path}': {raw_pitch!r}") from exc
+        if not isinstance(token, str) or not is_note_token(token):
+            raise ValueError(f"Fret prior pitch {pitch_value} in '{path}' must map to a note token, got {token!r}.")
+        string_value, fret_value = parse_note_token(token)
+        token_pitch = compute_note_pitch(string_value, fret_value)
+        if token_pitch != pitch_value:
+            raise ValueError(
+                f"Fret prior pitch {pitch_value} in '{path}' maps to token '{token}' with pitch {token_pitch}."
+            )
+        prior_by_pitch[pitch_value] = token
+
+    return prior_by_pitch
+
+
+def rewrite_notes_with_fret_prior(
+    text: str,
+    fret_prior: Dict[int, str],
+    fallback_fret_prior: Optional[Dict[int, str]] = None,
+) -> str:
+    tokens = [token for token in str(text).split() if token]
+    rewritten_tokens: List[str] = []
+    fallback_fret_prior = fallback_fret_prior or {}
+
+    for token in tokens:
+        if not is_note_token(token):
+            rewritten_tokens.append(token)
+            continue
+        try:
+            string_value, fret_value = parse_note_token(token)
+            pitch_value = compute_note_pitch(string_value, fret_value)
+        except Exception:
+            rewritten_tokens.append(token)
+            continue
+        rewritten_tokens.append(fret_prior.get(pitch_value, fallback_fret_prior.get(pitch_value, token)))
+
+    return " ".join(rewritten_tokens)
+
+
+def rewrite_predictions_with_fret_prior(
+    predictions: Sequence[str],
+    fret_prior: Optional[Dict[int, str]],
+    fallback_fret_prior: Optional[Dict[int, str]] = None,
+) -> List[str]:
+    if fret_prior is None:
+        return list(predictions)
+    return [
+        rewrite_notes_with_fret_prior(
+            text=prediction,
+            fret_prior=fret_prior,
+            fallback_fret_prior=fallback_fret_prior,
+        )
+        for prediction in predictions
+    ]
 
 
 def extract_note_events_from_text(text: str, allow_malformed: bool) -> List[NoteEvent]:
@@ -1486,6 +1572,8 @@ def evaluate_checkpoint_on_dataset(
     aligned_note_matcher: str,
     aligned_failure_policy: str,
     ignored_fx_tokens: Optional[Sequence[str]] = None,
+    fret_prior: Optional[Dict[int, str]] = None,
+    fallback_fret_prior: Optional[Dict[int, str]] = None,
     export_examples_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     checkpoint_path = checkpoint_resources["checkpoint_path"]
@@ -1563,11 +1651,17 @@ def evaluate_checkpoint_on_dataset(
         summary_path = manifest_export_dir / "summary.json"
         summary_path.write_text(json.dumps(exported_examples, indent=2), encoding="utf-8")
 
+    note_metric_predictions = rewrite_predictions_with_fret_prior(
+        predictions=decoded_predictions,
+        fret_prior=fret_prior,
+        fallback_fret_prior=fallback_fret_prior,
+    )
+
     metrics = build_eval_metrics(decoded_references, decoded_predictions)
     metrics.update(
         compute_note_detection_metrics(
             references=decoded_references,
-            predictions=decoded_predictions,
+            predictions=note_metric_predictions,
             note_time_tolerance_ms=note_time_tolerance_ms,
             note_tick_tolerance=note_tick_tolerance,
         )
@@ -1575,7 +1669,7 @@ def evaluate_checkpoint_on_dataset(
     metrics.update(
         compute_aligned_note_detection_metrics(
             references=decoded_references,
-            predictions=decoded_predictions,
+            predictions=note_metric_predictions,
             aligned_note_duration_tick_tolerance=aligned_note_duration_tick_tolerance,
             aligned_note_matcher=aligned_note_matcher,
             aligned_failure_policy=aligned_failure_policy,
@@ -1611,6 +1705,8 @@ def build_result_row(
     generation_max_length: int,
     aligned_note_matcher: str,
     shift_audio: bool,
+    fret_prior_path: Optional[Path],
+    fallback_fret_prior_path: Optional[Path],
     result: Dict[str, Any],
 ) -> Dict[str, Any]:
     manifest_path = manifest_resources["manifest_path"]
@@ -1629,6 +1725,9 @@ def build_result_row(
         "generation_max_length": generation_max_length,
         "alignment_method": aligned_note_matcher,
         "shift_audio": shift_audio,
+        "fret_prior_json": "" if fret_prior_path is None else str(fret_prior_path),
+        "fallback_fret_prior_json": "" if fallback_fret_prior_path is None else str(fallback_fret_prior_path),
+        "note_metrics_use_fret_prior": fret_prior_path is not None,
         "chunking_policy": "full_song_note_aligned",
         "elapsed_seconds": round(float(result["elapsed_seconds"]), 4),
     }
@@ -1682,6 +1781,16 @@ def main() -> None:
         Path(args.fx_ignore_token_list_path).expanduser().resolve() if args.fx_ignore_token_list_path else None
     )
     ignored_fx_tokens = load_ignored_fx_tokens(fx_ignore_token_list_path) if fx_filter_manifest_names else []
+    fret_prior_path = Path(args.fret_prior_json).expanduser().resolve() if args.fret_prior_json else None
+    fallback_fret_prior_path = (
+        Path(args.fallback_fret_prior_json).expanduser().resolve() if args.fallback_fret_prior_json else None
+    )
+    if fallback_fret_prior_path is not None and fret_prior_path is None:
+        raise ValueError("--fallback_fret_prior_json requires --fret_prior_json.")
+    fret_prior = load_fret_prior_argmax(fret_prior_path) if fret_prior_path is not None else None
+    fallback_fret_prior = (
+        load_fret_prior_argmax(fallback_fret_prior_path) if fallback_fret_prior_path is not None else None
+    )
 
     output_csv = Path(args.output_csv).expanduser().resolve()
     export_examples_dir = Path(args.export_examples_dir).expanduser().resolve() if args.export_examples_dir else None
@@ -1727,6 +1836,8 @@ def main() -> None:
                 aligned_note_matcher=args.aligned_note_matcher,
                 aligned_failure_policy=args.aligned_failure_policy,
                 ignored_fx_tokens=ignored_fx_tokens if manifest_uses_fx_filter else None,
+                fret_prior=fret_prior,
+                fallback_fret_prior=fallback_fret_prior,
                 export_examples_dir=export_examples_dir,
             )
             aggregate_rows.append(
@@ -1737,6 +1848,8 @@ def main() -> None:
                     generation_max_length=args.generation_max_length,
                     aligned_note_matcher=args.aligned_note_matcher,
                     shift_audio=manifest_uses_shift_audio,
+                    fret_prior_path=fret_prior_path,
+                    fallback_fret_prior_path=fallback_fret_prior_path,
                     result=result,
                 )
             )
