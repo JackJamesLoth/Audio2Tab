@@ -94,4 +94,4 @@ Currently the model is limited to up to 30 seconds of audio. However, longer aud
 
 ## Checkpoints
 
-We will host a checkpoint here soon!
+[Link to public checkpoints](https://drive.google.com/drive/folders/1JUL6N_Bc1gGT0m6jL29abUFNP2Sb1GA-?usp=sharing)
