@@ -58,6 +58,27 @@ python src/eval.py \
 
 This will evalutate two different trained models on the test splits of both GOAT and SynthTab as defined by the CSV files. It will also skip any audio chunks in which the alignment fails.
 
+### Full-song evaluation
+
+`--methods` selects how each checkpoint is evaluated; every method adds its own row (see the `method` column) to the output CSV:
+
+- `chunks` (default): per-chunk evaluation on chunks aligned to the annotation's note onsets.
+- `naive`: full-song transcription matching the `naive` method of guitar-tablature-transcription. Each song is cut into consecutive non-overlapping windows from the start of the audio (`--full_song_window_seconds`, default `--max_audio_seconds`), every window is decoded with the annotated tempo forced as `tempo:<bpm> start`, cut to exactly its own length, and the pieces are stitched and scored once per song against the whole annotation.
+- `naive_pred`: as `naive`, but the forced tempo is the median of the model's own per-window tempo predictions, the counterpart of guitar-tablature-transcription's `naive_bt`. Its `tempo_acc1`/`tempo_acc2` measure how well the model recovers the tempo.
+
+Every method is scored with the measure layer removed (a note tied across a barline counts once), as guitar-tablature-transcription does. `--disable_aligned_metrics` skips the parangonar aligned-note metrics.
+
+```
+python src/eval.py \
+  --manifest_csvs goat.csv \
+  --manifest_names goat \
+  --checkpoint_paths GOAT_CHECKPOINT \
+  --output_csv PATH/OUTPUT_FILE.csv \
+  --methods chunks naive naive_pred \
+  --disable_aligned_metrics \
+  --device cuda
+```
+
 ## Interence
 
 Use the following code to transcribe a specific audio file:

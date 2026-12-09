@@ -16,6 +16,18 @@ from infer import (
     sanitize_filename_component,
     try_decode_chunk_to_gp5,
 )
+from full_song import (
+    FullSongWindowDataset,
+    estimate_song_tempo,
+    full_song_reference,
+    cut_to_ticks,
+    flatten_plans,
+    parse_tempo_guess,
+    plan_full_songs,
+    stitch_naive,
+    vocabulary_tempos,
+)
+from measure_tokens import score_stream
 from train import (
     compute_token_accuracy,
     compute_word_error_rate,
@@ -52,6 +64,13 @@ DEFAULT_ALIGNED_NOTE_DURATION_TICK_TOLERANCE = 96
 DEFAULT_ALIGNED_NOTE_MATCHER = "dual_dtw"
 DEFAULT_ALIGNED_FAILURE_POLICY = "fallback"
 TICKS_PER_QUARTER_NOTE = 960.0
+FULL_SONG_METHODS = ("naive", "naive_pred")
+METHODS = ("chunks", *FULL_SONG_METHODS)
+CHUNKING_POLICIES = {
+    "chunks": "full_song_note_aligned",
+    "naive": "full_song_naive_fixed_window",
+    "naive_pred": "full_song_naive_pred_tempo",
+}
 DEFAULT_FX_IGNORE_TOKEN_LIST_PATH = Path("/data/home/acw644/Audio2Tab/notebooks/synthtab_token_filter.json")
 STANDARD_GUITAR_STRING_PITCHS = {
     1: 64,
@@ -155,6 +174,31 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=DEFAULT_PER_DEVICE_EVAL_BATCH_SIZE,
         help="Batch size to use for evaluation generation.",
+    )
+    parser.add_argument(
+        "--methods",
+        nargs="+",
+        choices=METHODS,
+        default=["chunks"],
+        help=(
+            "Evaluation methods, each contributing one row per checkpoint x manifest pair. "
+            "chunks: per-chunk evaluation on note-aligned chunks. "
+            "naive: full-song transcription from consecutive non-overlapping windows conditioned on the "
+            "annotated tempo, scored once per song (GTT's naive). "
+            "naive_pred: as naive, but conditioned on a per-song tempo the model predicts from the audio "
+            "(the counterpart of GTT's naive_bt)."
+        ),
+    )
+    parser.add_argument(
+        "--full_song_window_seconds",
+        type=float,
+        default=None,
+        help="Window length for the full-song methods. Defaults to --max_audio_seconds.",
+    )
+    parser.add_argument(
+        "--disable_aligned_metrics",
+        action="store_true",
+        help="Skip the parangonar aligned-note metrics entirely (GTT's metrics.disable_aligned_metrics).",
     )
     parser.add_argument(
         "--dataloader_num_workers",
@@ -1415,6 +1459,65 @@ def build_eval_metrics(references: Sequence[str], predictions: Sequence[str]) ->
     return metrics
 
 
+def compute_eval_metrics(
+    references: Sequence[str],
+    predictions: Sequence[str],
+    note_time_tolerance_ms: float,
+    note_tick_tolerance: int,
+    aligned_note_duration_tick_tolerance: int,
+    aligned_note_matcher: str,
+    aligned_failure_policy: str,
+    disable_aligned_metrics: bool = False,
+    ignored_fx_tokens: Optional[Sequence[str]] = None,
+    fret_prior: Optional[Dict[int, str]] = None,
+    fallback_fret_prior: Optional[Dict[int, str]] = None,
+) -> Dict[str, float]:
+    # Scored on GTT's footing: no measure layer, and a note tied across a barline counts once.
+    references = [score_stream(text) for text in references]
+    predictions = [score_stream(text) for text in predictions]
+    note_metric_predictions = rewrite_predictions_with_fret_prior(
+        predictions=predictions,
+        fret_prior=fret_prior,
+        fallback_fret_prior=fallback_fret_prior,
+    )
+
+    metrics = build_eval_metrics(references, predictions)
+    metrics.update(
+        compute_note_detection_metrics(
+            references=references,
+            predictions=note_metric_predictions,
+            note_time_tolerance_ms=note_time_tolerance_ms,
+            note_tick_tolerance=note_tick_tolerance,
+        )
+    )
+    if not disable_aligned_metrics:
+        metrics.update(
+            compute_aligned_note_detection_metrics(
+                references=references,
+                predictions=note_metric_predictions,
+                aligned_note_duration_tick_tolerance=aligned_note_duration_tick_tolerance,
+                aligned_note_matcher=aligned_note_matcher,
+                aligned_failure_policy=aligned_failure_policy,
+            )
+        )
+    metrics.update(
+        compute_fx_detection_metrics(
+            references=references,
+            predictions=predictions,
+            note_time_tolerance_ms=note_time_tolerance_ms,
+            note_tick_tolerance=note_tick_tolerance,
+            ignored_fx_tokens=ignored_fx_tokens,
+        )
+    )
+    metrics.update(
+        compute_tempo_accuracy_metrics(
+            references=references,
+            predictions=predictions,
+        )
+    )
+    return metrics
+
+
 @dataclass
 class EvalDataCollator:
     processor_feature_extractor: Any
@@ -1561,29 +1664,16 @@ def evaluate_checkpoint_on_dataset(
     checkpoint_resources: Dict[str, Any],
     manifest_resources: Dict[str, Any],
     dataset: DadaGPChunkDataset,
+    model_bundle: Tuple[Any, Any, Any, Any, str],
     target_sample_rate: int,
     generation_max_length: int,
-    device_arg: str,
     per_device_eval_batch_size: int,
     dataloader_num_workers: int,
-    note_time_tolerance_ms: float,
-    note_tick_tolerance: int,
-    aligned_note_duration_tick_tolerance: int,
-    aligned_note_matcher: str,
-    aligned_failure_policy: str,
-    ignored_fx_tokens: Optional[Sequence[str]] = None,
-    fret_prior: Optional[Dict[int, str]] = None,
-    fallback_fret_prior: Optional[Dict[int, str]] = None,
+    metric_kwargs: Dict[str, Any],
     export_examples_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     checkpoint_path = checkpoint_resources["checkpoint_path"]
-    inference_imports, tokenizer, feature_extractor, model, device = load_eval_model_bundle(
-        checkpoint_path=checkpoint_path,
-        tokenizer_dir=checkpoint_resources["tokenizer_dir"],
-        feature_extractor_dir=checkpoint_resources["feature_extractor_dir"],
-        generation_max_length=generation_max_length,
-        device_arg=device_arg,
-    )
+    inference_imports, tokenizer, feature_extractor, model, device = model_bundle
     torch_module = inference_imports["torch"]
     data_loader = torch_module.utils.data.DataLoader(
         dataset,
@@ -1651,48 +1741,188 @@ def evaluate_checkpoint_on_dataset(
         summary_path = manifest_export_dir / "summary.json"
         summary_path.write_text(json.dumps(exported_examples, indent=2), encoding="utf-8")
 
-    note_metric_predictions = rewrite_predictions_with_fret_prior(
-        predictions=decoded_predictions,
-        fret_prior=fret_prior,
-        fallback_fret_prior=fallback_fret_prior,
-    )
-
-    metrics = build_eval_metrics(decoded_references, decoded_predictions)
-    metrics.update(
-        compute_note_detection_metrics(
-            references=decoded_references,
-            predictions=note_metric_predictions,
-            note_time_tolerance_ms=note_time_tolerance_ms,
-            note_tick_tolerance=note_tick_tolerance,
-        )
-    )
-    metrics.update(
-        compute_aligned_note_detection_metrics(
-            references=decoded_references,
-            predictions=note_metric_predictions,
-            aligned_note_duration_tick_tolerance=aligned_note_duration_tick_tolerance,
-            aligned_note_matcher=aligned_note_matcher,
-            aligned_failure_policy=aligned_failure_policy,
-        )
-    )
-    metrics.update(
-        compute_fx_detection_metrics(
-            references=decoded_references,
-            predictions=decoded_predictions,
-            note_time_tolerance_ms=note_time_tolerance_ms,
-            note_tick_tolerance=note_tick_tolerance,
-            ignored_fx_tokens=ignored_fx_tokens,
-        )
-    )
-    metrics.update(
-        compute_tempo_accuracy_metrics(
-            references=decoded_references,
-            predictions=decoded_predictions,
-        )
-    )
+    metrics = compute_eval_metrics(decoded_references, decoded_predictions, **metric_kwargs)
     return {
         "device": device,
         "num_examples": len(dataset),
+        "elapsed_seconds": elapsed_seconds,
+        "metrics": metrics,
+    }
+
+
+def special_token_id(tokenizer: Any, token: str) -> int:
+    token_id = tokenizer.convert_tokens_to_ids(token)
+    if token_id is None or (token_id == tokenizer.unk_token_id and token != tokenizer.unk_token):
+        raise ValueError(f"Token '{token}' is not in the tokenizer vocabulary, so it cannot be forced as a prefix.")
+    return int(token_id)
+
+
+def decoder_bos_prefix(bos_id: int) -> List[int]:
+    # Training labels keep the tokenizer's leading <|bos|> and Whisper shifts them right with <|bos|> as the
+    # decoder start token, so every training decode opened <|bos|> <|bos|> tempo:X start.
+    return [bos_id, bos_id]
+
+
+def build_window_data_loader(
+    torch_module: Any,
+    dataset: FullSongWindowDataset,
+    feature_extractor: Any,
+    target_sample_rate: int,
+    per_device_eval_batch_size: int,
+    dataloader_num_workers: int,
+) -> Any:
+    return torch_module.utils.data.DataLoader(
+        dataset,
+        batch_size=per_device_eval_batch_size,
+        shuffle=False,
+        num_workers=dataloader_num_workers,
+        collate_fn=EvalDataCollator(
+            processor_feature_extractor=feature_extractor,
+            target_sample_rate=target_sample_rate,
+        ),
+    )
+
+
+def predict_window_tempos(
+    model_bundle: Tuple[Any, Any, Any, Any, str],
+    window_dataset: FullSongWindowDataset,
+    target_sample_rate: int,
+    per_device_eval_batch_size: int,
+    dataloader_num_workers: int,
+) -> List[Optional[float]]:
+    """Return the model's own tempo guess for every window: one greedy decoder step after the BOS prefix."""
+    inference_imports, tokenizer, feature_extractor, model, device = model_bundle
+    torch_module = inference_imports["torch"]
+    bos_id = int(tokenizer.bos_token_id)
+    data_loader = build_window_data_loader(
+        torch_module,
+        window_dataset,
+        feature_extractor,
+        target_sample_rate,
+        per_device_eval_batch_size,
+        dataloader_num_workers,
+    )
+
+    guesses: List[Optional[float]] = []
+    for batch in progress_iterable(data_loader, description="Predicting window tempos", total=len(data_loader)):
+        input_features = batch["input_features"].to(device)
+        decoder_input_ids = torch_module.tensor(
+            [decoder_bos_prefix(bos_id)] * input_features.shape[0], dtype=torch_module.long, device=device
+        )
+        with torch_module.no_grad():
+            logits = model(input_features=input_features, decoder_input_ids=decoder_input_ids).logits[:, -1]
+        first_tokens = tokenizer.convert_ids_to_tokens(logits.argmax(dim=-1).cpu().tolist())
+        guesses.extend(parse_tempo_guess(token) for token in first_tokens)
+    return guesses
+
+
+def evaluate_checkpoint_full_song(
+    method: str,
+    dataset: DadaGPChunkDataset,
+    model_bundle: Tuple[Any, Any, Any, Any, str],
+    target_sample_rate: int,
+    generation_max_length: int,
+    per_device_eval_batch_size: int,
+    dataloader_num_workers: int,
+    window_seconds: float,
+    shift_audio: bool,
+    metric_kwargs: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Transcribe every song from consecutive non-overlapping windows and score one pair per song.
+
+    `naive` forces each song's annotated tempo on every window. `naive_pred` first asks the model for a tempo
+    guess per window, takes the median per song (snapped to the vocabulary) and forces that instead, without
+    the count-in shift, which is read off the annotation (GTT's tracked grid applies none either).
+    """
+    if method not in FULL_SONG_METHODS:
+        raise ValueError(f"Unsupported full-song method: {method}")
+    inference_imports, tokenizer, feature_extractor, model, device = model_bundle
+    torch_module = inference_imports["torch"]
+    songs = dataset.songs
+    rows = dataset.rows
+    started_at = time.time()
+
+    if method == "naive":
+        plans = plan_full_songs(songs, window_seconds, shift_audio, lambda _, song: song.initial_tempo)
+    else:
+        guess_plans = plan_full_songs(songs, window_seconds, False, lambda _, song: song.initial_tempo)
+        guesses = predict_window_tempos(
+            model_bundle,
+            FullSongWindowDataset(rows, guess_plans, target_sample_rate),
+            target_sample_rate,
+            per_device_eval_batch_size,
+            dataloader_num_workers,
+        )
+        guesses_by_song: Dict[int, List[Optional[float]]] = {}
+        for (plan_index, _), guess in zip(flatten_plans(guess_plans), guesses):
+            guesses_by_song.setdefault(plan_index, []).append(guess)
+
+        tempos = vocabulary_tempos(extract_valid_token_set(tokenizer))
+        song_tempos: Dict[int, int] = {}
+        for song_index, song in enumerate(songs):
+            bpm, used_fallback = estimate_song_tempo(guesses_by_song.get(song_index, []), tempos)
+            song_tempos[song_index] = bpm
+            if used_fallback:
+                print(
+                    f"Warning: no usable tempo guess for '{song.audio_path}'; "
+                    f"falling back to {bpm} bpm."
+                )
+            elif abs(bpm - song.initial_tempo) / float(song.initial_tempo) > 0.04:
+                print(
+                    f"Predicted tempo for '{song.audio_path}' disagrees with the annotation: "
+                    f"{bpm} bpm predicted against {song.initial_tempo} bpm annotated."
+                )
+        plans = plan_full_songs(songs, window_seconds, False, lambda index, _: song_tempos[index])
+
+    window_dataset = FullSongWindowDataset(rows, plans, target_sample_rate)
+    data_loader = build_window_data_loader(
+        torch_module,
+        window_dataset,
+        feature_extractor,
+        target_sample_rate,
+        per_device_eval_batch_size,
+        dataloader_num_workers,
+    )
+    bos_id = int(tokenizer.bos_token_id)
+    start_id = special_token_id(tokenizer, "start")
+    tempo_ids = {plan.bpm: special_token_id(tokenizer, f"tempo:{plan.bpm}") for plan in plans if plan.windows}
+    window_index = flatten_plans(plans)
+    print(f"{method}: decoding {len(window_dataset)} window(s) across {len(plans)} song(s).")
+
+    decoded_windows: List[str] = []
+    for batch in progress_iterable(data_loader, description=f"Decoding {method} windows", total=len(data_loader)):
+        input_features = batch["input_features"].to(device)
+        batch_plans = [
+            plans[plan_index]
+            for plan_index, _ in window_index[len(decoded_windows) : len(decoded_windows) + input_features.shape[0]]
+        ]
+        decoder_input_ids = torch_module.tensor(
+            [[*decoder_bos_prefix(bos_id), tempo_ids[plan.bpm], start_id] for plan in batch_plans],
+            dtype=torch_module.long,
+            device=device,
+        )
+        with torch_module.no_grad():
+            generated_ids = model.generate(
+                input_features=input_features,
+                decoder_input_ids=decoder_input_ids,
+                max_length=generation_max_length,
+            )
+        decoded_windows.extend(text.strip() for text in decode_predictions(generated_ids.cpu().tolist(), tokenizer))
+
+    pieces_by_plan: List[List[List[str]]] = [[] for _ in plans]
+    for (plan_index, plan_window_index), text in zip(window_index, decoded_windows):
+        window = plans[plan_index].windows[plan_window_index]
+        pieces_by_plan[plan_index].append(cut_to_ticks(text.split(), window.window_ticks))
+
+    predictions = [stitch_naive(pieces, plan.bpm) for plan, pieces in zip(plans, pieces_by_plan)]
+    references = [full_song_reference(songs[plan.song_index]) for plan in plans]
+    elapsed_seconds = time.time() - started_at
+
+    metrics = compute_eval_metrics(references, predictions, **metric_kwargs)
+    return {
+        "device": device,
+        "num_examples": len(plans),
+        "num_windows": len(window_dataset),
         "elapsed_seconds": elapsed_seconds,
         "metrics": metrics,
     }
@@ -1708,9 +1938,13 @@ def build_result_row(
     fret_prior_path: Optional[Path],
     fallback_fret_prior_path: Optional[Path],
     result: Dict[str, Any],
+    method: str = "chunks",
+    full_song_window_seconds: Optional[float] = None,
+    aligned_metrics_enabled: bool = True,
 ) -> Dict[str, Any]:
     manifest_path = manifest_resources["manifest_path"]
     row = {
+        "method": method,
         "manifest_csv": str(manifest_path),
         "manifest_name": manifest_path.name,
         "manifest_id": manifest_resources["manifest_id"],
@@ -1721,14 +1955,19 @@ def build_result_row(
         "feature_extractor_dir": str(checkpoint_resources["feature_extractor_dir"]),
         "test_split": test_split,
         "num_examples": result["num_examples"],
+        "num_windows": result.get("num_windows", ""),
         "device": result["device"],
         "generation_max_length": generation_max_length,
-        "alignment_method": aligned_note_matcher,
-        "shift_audio": shift_audio,
+        "alignment_method": aligned_note_matcher if aligned_metrics_enabled else "",
+        "aligned_metrics_enabled": aligned_metrics_enabled,
+        # The count-in shift is read off the annotation, so `naive_pred` never applies it.
+        "shift_audio": shift_audio and method != "naive_pred",
         "fret_prior_json": "" if fret_prior_path is None else str(fret_prior_path),
         "fallback_fret_prior_json": "" if fallback_fret_prior_path is None else str(fallback_fret_prior_path),
         "note_metrics_use_fret_prior": fret_prior_path is not None,
-        "chunking_policy": "full_song_note_aligned",
+        "chunking_policy": CHUNKING_POLICIES[method],
+        "full_song_window_seconds": "" if method == "chunks" else full_song_window_seconds,
+        "scoring": "measure_stripped",
         "elapsed_seconds": round(float(result["elapsed_seconds"]), 4),
     }
     for metric_name, metric_value in result["metrics"].items():
@@ -1739,10 +1978,10 @@ def build_result_row(
 def write_results_csv(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
     if not rows:
         raise ValueError("No evaluation rows were produced; refusing to write an empty results CSV.")
-    fieldnames = list(rows[0].keys())
+    fieldnames = list(dict.fromkeys(key for row in rows for key in row))
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer = csv.DictWriter(handle, fieldnames=fieldnames, restval="")
         writer.writeheader()
         for row in rows:
             writer.writerow(row)
@@ -1796,8 +2035,20 @@ def main() -> None:
     export_examples_dir = Path(args.export_examples_dir).expanduser().resolve() if args.export_examples_dir else None
     aggregate_rows: List[Dict[str, Any]] = []
 
+    methods = list(dict.fromkeys(args.methods))
+    full_song_window_seconds = (
+        float(args.full_song_window_seconds) if args.full_song_window_seconds else float(args.max_audio_seconds)
+    )
+
     for checkpoint_resource in checkpoint_resources:
-        tokenizer = inference_imports["PreTrainedTokenizerFast"].from_pretrained(str(checkpoint_resource["tokenizer_dir"]))
+        model_bundle = load_eval_model_bundle(
+            checkpoint_path=checkpoint_resource["checkpoint_path"],
+            tokenizer_dir=checkpoint_resource["tokenizer_dir"],
+            feature_extractor_dir=checkpoint_resource["feature_extractor_dir"],
+            generation_max_length=args.generation_max_length,
+            device_arg=args.device,
+        )
+        tokenizer = model_bundle[1]
         for manifest_resource in manifest_resources:
             manifest_path = manifest_resource["manifest_path"]
             manifest_uses_fx_filter = manifest_matches_selectors(manifest_resource, fx_filter_manifest_names)
@@ -1821,38 +2072,61 @@ def main() -> None:
                 eval_hop_seconds=args.max_audio_seconds,
                 shift_audio=manifest_uses_shift_audio,
             )
-            result = evaluate_checkpoint_on_dataset(
-                checkpoint_resources=checkpoint_resource,
-                manifest_resources=manifest_resource,
-                dataset=dataset,
-                target_sample_rate=args.target_sample_rate,
-                generation_max_length=args.generation_max_length,
-                device_arg=args.device,
-                per_device_eval_batch_size=args.per_device_eval_batch_size,
-                dataloader_num_workers=args.dataloader_num_workers,
-                note_time_tolerance_ms=args.note_time_tolerance_ms,
-                note_tick_tolerance=args.note_tick_tolerance,
-                aligned_note_duration_tick_tolerance=args.aligned_note_duration_tick_tolerance,
-                aligned_note_matcher=args.aligned_note_matcher,
-                aligned_failure_policy=args.aligned_failure_policy,
-                ignored_fx_tokens=ignored_fx_tokens if manifest_uses_fx_filter else None,
-                fret_prior=fret_prior,
-                fallback_fret_prior=fallback_fret_prior,
-                export_examples_dir=export_examples_dir,
-            )
-            aggregate_rows.append(
-                build_result_row(
-                    manifest_resources=manifest_resource,
-                    checkpoint_resources=checkpoint_resource,
-                    test_split=args.test_split,
-                    generation_max_length=args.generation_max_length,
-                    aligned_note_matcher=args.aligned_note_matcher,
-                    shift_audio=manifest_uses_shift_audio,
-                    fret_prior_path=fret_prior_path,
-                    fallback_fret_prior_path=fallback_fret_prior_path,
-                    result=result,
+            metric_kwargs = {
+                "note_time_tolerance_ms": args.note_time_tolerance_ms,
+                "note_tick_tolerance": args.note_tick_tolerance,
+                "aligned_note_duration_tick_tolerance": args.aligned_note_duration_tick_tolerance,
+                "aligned_note_matcher": args.aligned_note_matcher,
+                "aligned_failure_policy": args.aligned_failure_policy,
+                "disable_aligned_metrics": args.disable_aligned_metrics,
+                "ignored_fx_tokens": ignored_fx_tokens if manifest_uses_fx_filter else None,
+                "fret_prior": fret_prior,
+                "fallback_fret_prior": fallback_fret_prior,
+            }
+            for method in methods:
+                print(f"Running method '{method}'")
+                if method == "chunks":
+                    result = evaluate_checkpoint_on_dataset(
+                        checkpoint_resources=checkpoint_resource,
+                        manifest_resources=manifest_resource,
+                        dataset=dataset,
+                        model_bundle=model_bundle,
+                        target_sample_rate=args.target_sample_rate,
+                        generation_max_length=args.generation_max_length,
+                        per_device_eval_batch_size=args.per_device_eval_batch_size,
+                        dataloader_num_workers=args.dataloader_num_workers,
+                        metric_kwargs=metric_kwargs,
+                        export_examples_dir=export_examples_dir,
+                    )
+                else:
+                    result = evaluate_checkpoint_full_song(
+                        method=method,
+                        dataset=dataset,
+                        model_bundle=model_bundle,
+                        target_sample_rate=args.target_sample_rate,
+                        generation_max_length=args.generation_max_length,
+                        per_device_eval_batch_size=args.per_device_eval_batch_size,
+                        dataloader_num_workers=args.dataloader_num_workers,
+                        window_seconds=full_song_window_seconds,
+                        shift_audio=manifest_uses_shift_audio,
+                        metric_kwargs=metric_kwargs,
+                    )
+                aggregate_rows.append(
+                    build_result_row(
+                        manifest_resources=manifest_resource,
+                        checkpoint_resources=checkpoint_resource,
+                        test_split=args.test_split,
+                        generation_max_length=args.generation_max_length,
+                        aligned_note_matcher=args.aligned_note_matcher,
+                        shift_audio=manifest_uses_shift_audio,
+                        fret_prior_path=fret_prior_path,
+                        fallback_fret_prior_path=fallback_fret_prior_path,
+                        result=result,
+                        method=method,
+                        full_song_window_seconds=full_song_window_seconds,
+                        aligned_metrics_enabled=not args.disable_aligned_metrics,
+                    )
                 )
-            )
 
     write_results_csv(output_csv, aggregate_rows)
     print(f"Wrote evaluation results to {output_csv}")

@@ -1,5 +1,10 @@
 .ipynb_checkpoints/
 src/__pycache__/
+inference_test/
+models/
+output/
+eval/
+
 
 goat_manifest_analysis_per_file.csv
 goat_manifest_analysis_summary.csv
@@ -25,8 +30,14 @@ notebooks/all_tokens_dadagp_normalized.json
 notebooks/all_tokens_dadagp.json
 notebooks/alltokens_fixed.json
 notebooks/alltokens.json
+scripts/make_dev_manifest.py
+
 
 notebooks/analyse_results.ipynb
 notebooks/audio_setup.ipynb
 notebooks/check_goat_split.ipynb
 old_csvs/
+
+uv.lock
+pyproject.toml
+.python-version
